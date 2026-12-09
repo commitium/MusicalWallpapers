@@ -6,7 +6,7 @@ asciiLarp rebuilds each picture as a grid of solid full-block cells. The glyph i
 
 Animation is fixed at **24 frames per second**. That rate is not a setting.
 
-The program is a small Rust daemon, `mwp`. It is not a browser and it does not collect telemetry. Video is decoded locally with ffmpeg, with audio decoding turned off (`-an`), so MusicalWallpapers does not play the media's sound.
+The program is a small Rust daemon, `mwp`. It is not a browser and it does not collect telemetry. Video is decoded locally with ffmpeg, with audio decoding turned off (`-an`). Pass `mwp play --audio` to play that file's soundtrack. Without the flag, a video mpv or the browser is already playing is not heard twice.
 
 ![asciiLarp color bars](docs/examples/frame-000.png)
 

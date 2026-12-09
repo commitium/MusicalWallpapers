@@ -27,7 +27,7 @@ use mwp_media::{
     browser_is_fresh, browser_player, choose, classify_location, decode_dimensions, download_path,
     load_artwork, poll_mpris, poll_mpv, probe_path, resolve_youtube, AudioMonitor, AudioState,
     Candidates, Chosen, DecoderHandle, DecoderMsg, DownloadPoll, ExplicitPlay, FrameSource,
-    MediaKind, Playback, PlayerSnapshot, Probe, RankSource, RawFrame, VideoDownload,
+    MediaKind, Playback, PlayerSnapshot, Probe, RankSource, RawFrame, Soundtrack, VideoDownload,
 };
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag as signal_flag;
@@ -137,6 +137,10 @@ struct Engine {
     download: Option<VideoDownload>,
     download_failed: Option<String>,
     downloaded: Vec<(String, PathBuf)>,
+    decoder_start: Duration,
+    play_audio: bool,
+    soundtrack: Option<Soundtrack>,
+    soundtrack_for: Option<String>,
 }
 
 pub fn serve(config_path: Option<&Path>) -> anyhow::Result<()> {
@@ -337,6 +341,10 @@ impl Engine {
             download: None,
             download_failed: None,
             downloaded: Vec::new(),
+            decoder_start: Duration::ZERO,
+            play_audio: false,
+            soundtrack: None,
+            soundtrack_for: None,
         })
     }
 
@@ -577,11 +585,15 @@ impl Engine {
             return Ok(());
         };
         if playback == Playback::Paused {
+            self.stop_soundtrack();
             self.message = format!("paused: {title}");
             return Ok(());
         }
         let path = match self.prepare_remote(&frames, &title)? {
-            RemotePrep::Paused => return Ok(()),
+            RemotePrep::Paused => {
+                self.stop_soundtrack();
+                return Ok(());
+            }
             RemotePrep::Path(path) => path,
         };
         let (src_w, src_h) = video_size.unwrap_or((640, 360));
@@ -594,12 +606,44 @@ impl Engine {
         };
         self.fit_grid_to_screen();
         self.ensure_decoder(&path, start, src_w, src_h)?;
-        self.message = format!("video: {title}");
+        if self.play_audio && !external {
+            self.message = format!("video: {title} (audio)");
+            self.sync_soundtrack(&path);
+        } else {
+            self.stop_soundtrack();
+            self.message = format!("video: {title}");
+        }
         if external {
             self.seek_if_player_jumped(&path, estimated, src_w, src_h)?;
         }
         self.pace_local()?;
         Ok(())
+    }
+
+    fn sync_soundtrack(&mut self, path: &str) {
+        if path.starts_with("http://") || path.starts_with("https://") {
+            self.stop_soundtrack();
+            return;
+        }
+        if self.soundtrack_for.as_deref() == Some(path) {
+            return;
+        }
+        match Soundtrack::open(Path::new(path), self.decoder_start) {
+            Ok(track) => {
+                self.soundtrack = Some(track);
+                self.soundtrack_for = Some(path.to_string());
+            }
+            Err(err) => {
+                self.soundtrack = None;
+                self.soundtrack_for = Some(path.to_string());
+                self.message = format!("audio: {err}");
+            }
+        }
+    }
+
+    fn stop_soundtrack(&mut self) {
+        self.soundtrack = None;
+        self.soundtrack_for = None;
     }
 
     fn fit_grid_to_screen(&mut self) {
@@ -799,6 +843,8 @@ impl Engine {
             Ok(handle) => {
                 self.decoder = Some(handle);
                 self.decoder_key = Some(path.to_string());
+                self.decoder_start = start;
+                self.soundtrack_for = None;
                 self.pending = None;
                 self.clock.reset(Instant::now());
                 self.last_seek = Instant::now();
@@ -945,6 +991,7 @@ impl Engine {
         self.decoder = None;
         self.decoder_key = None;
         self.pending = None;
+        self.stop_soundtrack();
         if !matches!(self.audio.state(), AudioState::Off) {
             self.audio = AudioMonitor::off();
         }
@@ -1003,6 +1050,7 @@ impl Engine {
 
     fn shutdown(&mut self) {
         self.decoder = None;
+        self.stop_soundtrack();
         let _ = self.apply_idle();
     }
 
@@ -1084,8 +1132,12 @@ impl Engine {
                     status: Some(self.status()),
                 }
             }
-            Request::Play { path } => {
+            Request::Play { path, audio } => {
                 let remote = path.starts_with("http://") || path.starts_with("https://");
+                self.play_audio = audio;
+                if !audio {
+                    self.stop_soundtrack();
+                }
                 self.explicit = Some(PathBuf::from(&path));
                 self.youtube = None;
                 self.download = None;

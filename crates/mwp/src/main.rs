@@ -73,7 +73,12 @@ enum Command {
         config: Option<PathBuf>,
     },
     /// Play a local file, or a YouTube / direct media URL.
-    Play { target: String },
+    Play {
+        target: String,
+        /// Play the file's audio track. Off unless you pass this flag.
+        #[arg(long)]
+        audio: bool,
+    },
     /// Chrome/Firefox native messaging host. Forwards metadata to the daemon.
     BrowserHost,
 }
@@ -212,15 +217,20 @@ fn run() -> anyhow::Result<ExitCode> {
             })?;
             println!("wrote {count} asciiLarp frame(s) to {}", output.display());
         }
-        Command::Play { target } => {
+        Command::Play { target, audio } => {
             let target = play_target(&target)?;
             let response = exchange(&Request::Play {
                 path: target.clone(),
+                audio,
             })?;
             if !response.ok {
                 return Err(anyhow::anyhow!(response.error));
             }
-            println!("playing {target}");
+            if audio {
+                println!("playing {target} with audio");
+            } else {
+                println!("playing {target}");
+            }
         }
         Command::BrowserHost => mwp::browser_host::run()?,
     }

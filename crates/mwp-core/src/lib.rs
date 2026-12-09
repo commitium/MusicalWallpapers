@@ -300,9 +300,17 @@ pub enum Request {
     Status,
     Reload,
     Stop,
-    SetMode { mode: Mode },
-    Play { path: String },
-    BrowserUpdate { payload: BrowserUpdate },
+    SetMode {
+        mode: Mode,
+    },
+    Play {
+        path: String,
+        #[serde(default)]
+        audio: bool,
+    },
+    BrowserUpdate {
+        payload: BrowserUpdate,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

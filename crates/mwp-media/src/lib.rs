@@ -14,6 +14,7 @@ mod download;
 mod mpris;
 mod mpv;
 mod probe;
+mod soundtrack;
 mod source;
 
 pub use artwork::{load_artwork, ArtError};
@@ -28,6 +29,7 @@ pub use download::{download_path, DownloadPoll, VideoDownload};
 pub use mpris::{poll_mpris, poll_mpris_address, MprisError, MprisSnapshot};
 pub use mpv::{poll_mpv, MpvError, MpvSnapshot};
 pub use probe::{probe_command_output, probe_path, Probe, ProbeError};
+pub use soundtrack::Soundtrack;
 pub use source::{classify_location, FrameSource, LocationKind};
 
 use std::time::Duration;
