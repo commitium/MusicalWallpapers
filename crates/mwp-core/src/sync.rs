@@ -12,6 +12,9 @@ use asciilarp::{FPS, FRAME_PERIOD_US};
 use std::time::{Duration, Instant};
 
 pub const SEEK_GAP_US: u64 = 500_000;
+/// Player follow restarts ffmpeg only for a real skip. Half-second MPRIS
+/// jitter used to restart the decoder and made the wallpaper stutter.
+pub const FOLLOW_SEEK_GAP_US: u64 = 2_000_000;
 
 #[derive(Debug, Clone)]
 pub struct FrameClock {
@@ -63,4 +66,8 @@ pub fn frames_between(from_us: u64, to_us: u64) -> u64 {
 
 pub fn needs_seek(decoded_pts_us: u64, target_pts_us: u64) -> bool {
     decoded_pts_us.abs_diff(target_pts_us) > SEEK_GAP_US
+}
+
+pub fn player_jumped(presented_pts_us: u64, player_pts_us: u64) -> bool {
+    presented_pts_us.abs_diff(player_pts_us) > FOLLOW_SEEK_GAP_US
 }

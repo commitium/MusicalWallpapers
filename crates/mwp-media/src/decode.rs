@@ -44,6 +44,18 @@ impl DecoderHandle {
         spawn_with_args(&args, start)
     }
 
+    /// Keyframe seek. Used when a player jumps, so ffmpeg does not decode
+    /// from the start of the file before the wallpaper can move again.
+    pub fn spawn_fast(
+        path: &Path,
+        start: Duration,
+        width: u32,
+        height: u32,
+    ) -> std::io::Result<Self> {
+        let args = ffmpeg_args(path, start, width, height, false);
+        spawn_with_args(&args, start)
+    }
+
     pub fn try_recv(&mut self) -> Option<DecoderMsg> {
         let rx = self.rx.as_ref()?;
         match rx.try_recv() {

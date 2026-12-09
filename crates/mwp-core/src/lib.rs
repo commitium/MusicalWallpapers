@@ -5,7 +5,9 @@
 
 mod sync;
 
-pub use sync::{frames_between, needs_seek, FrameClock, SEEK_GAP_US};
+pub use sync::{
+    frames_between, needs_seek, player_jumped, FrameClock, FOLLOW_SEEK_GAP_US, SEEK_GAP_US,
+};
 
 use asciilarp::Settings as AsciiLarpSettings;
 use serde::{Deserialize, Serialize};
@@ -477,5 +479,7 @@ mod tests {
         assert!(needs_seek(0, 600_000));
         assert!(!needs_seek(0, 100_000));
         assert!(needs_seek(1_000_000, 0));
+        assert!(!player_jumped(1_000_000, 1_400_000));
+        assert!(player_jumped(0, 2_500_000));
     }
 }

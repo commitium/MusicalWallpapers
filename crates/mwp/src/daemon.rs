@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context};
 use asciilarp::{cover_crop, place_on_canvas, AsciiLarp, Frame, Raster, FPS};
 use mwp_core::{
-    needs_seek, BrowserUpdate, Config, EffectiveMode, FrameClock, Mode, Request, Response, Status,
-    SEEK_GAP_US,
+    player_jumped, BrowserUpdate, Config, EffectiveMode, FrameClock, Mode, Request, Response,
+    Status,
 };
 use mwp_display::{connect, BackendKind, ConnectOptions, Wallpaper};
 use mwp_media::{
@@ -133,6 +133,7 @@ struct Engine {
     ytdlp: bool,
     held_pts: Option<u64>,
     youtube: Option<(String, String)>,
+    fitted: Option<(u32, u32)>,
 }
 
 pub fn serve(config_path: Option<&Path>) -> anyhow::Result<()> {
@@ -329,6 +330,7 @@ impl Engine {
             ytdlp,
             held_pts: None,
             youtube: None,
+            fitted: None,
         })
     }
 
@@ -569,20 +571,65 @@ impl Engine {
             None => return Ok(()),
         };
         let (src_w, src_h) = video_size.unwrap_or((640, 360));
-        let external = !matches!(source, RankSource::Explicit) && estimated > Duration::ZERO;
-        let start = if external {
+        let external = !matches!(source, RankSource::Explicit);
+        let starting = self.decoder.is_none();
+        let start = if starting && external {
             estimated
         } else {
             Duration::from_micros(self.held_pts.unwrap_or(0))
         };
-        self.ensure_decoder(&path, start, src_w, src_h, external)?;
+        self.fit_grid_to_screen();
+        self.ensure_decoder(&path, start, src_w, src_h)?;
         self.message = format!("video: {title}");
         if external {
-            self.sync_external()?;
-        } else {
-            self.pace_local()?;
+            self.seek_if_player_jumped(&path, estimated, src_w, src_h)?;
         }
+        self.pace_local()?;
         Ok(())
+    }
+
+    fn fit_grid_to_screen(&mut self) {
+        let Some((width, height)) = self.backend.canvas_size() else {
+            return;
+        };
+        if width < 64 || height < 64 || self.fitted == Some((width, height)) {
+            return;
+        }
+        let block = self.renderer.settings().block_width;
+        let current = self.renderer.settings().columns;
+        let columns = asciilarp::display_columns(width, block, self.config.asciilarp.columns);
+        if columns != current {
+            let mut next = self.renderer.settings().clone();
+            next.columns = columns;
+            if self.renderer.set_settings(next).is_err() {
+                return;
+            }
+            self.art_key = None;
+        }
+        self.fitted = Some((width, height));
+    }
+
+    fn seek_if_player_jumped(
+        &mut self,
+        path: &str,
+        target: Duration,
+        src_w: u32,
+        src_h: u32,
+    ) -> anyhow::Result<()> {
+        let Some(presented) = self.held_pts else {
+            return Ok(());
+        };
+        if !player_jumped(presented, target.as_micros() as u64) {
+            return Ok(());
+        }
+        if self.last_seek.elapsed() < Duration::from_secs(3) {
+            return Ok(());
+        }
+        self.decoder = None;
+        self.decoder_key = None;
+        self.pending = None;
+        self.held_pts = None;
+        self.ensure_decoder(path, target, src_w, src_h)
     }
 
     fn resolve_frames(&mut self, source: &FrameSource) -> anyhow::Result<Option<String>> {
@@ -629,29 +676,9 @@ impl Engine {
         start: Duration,
         src_w: u32,
         src_h: u32,
-        external: bool,
     ) -> anyhow::Result<()> {
-        let same_path = self.decoder.is_some() && self.decoder_key.as_deref() == Some(path);
-        if same_path && !external {
+        if self.decoder.is_some() && self.decoder_key.as_deref() == Some(path) {
             return Ok(());
-        }
-        if same_path && external && self.last_seek.elapsed() < Duration::from_secs(1) {
-            return Ok(());
-        }
-        if same_path && external {
-            let decoded = self
-                .pending
-                .as_ref()
-                .map(|frame| frame.pts_us)
-                .unwrap_or_else(|| {
-                    self.decoder
-                        .as_ref()
-                        .map(|decoder| decoder.next_pts_us())
-                        .unwrap_or(0)
-                });
-            if !needs_seek(decoded, start.as_micros() as u64) {
-                return Ok(());
-            }
         }
         let probed = if path.starts_with("http://") || path.starts_with("https://") {
             None
@@ -664,7 +691,12 @@ impl Engine {
             }
             _ => decode_dimensions(src_w, src_h, self.renderer.settings())?,
         };
-        match DecoderHandle::spawn(Path::new(path), start, w, h) {
+        let opened = if start > Duration::from_millis(400) {
+            DecoderHandle::spawn_fast(Path::new(path), start, w, h)
+        } else {
+            DecoderHandle::spawn(Path::new(path), start, w, h)
+        };
+        match opened {
             Ok(handle) => {
                 self.decoder = Some(handle);
                 self.decoder_key = Some(path.to_string());
@@ -706,44 +738,6 @@ impl Engine {
             self.push_frame(&frame)?;
             self.clock.advance();
         }
-        Ok(())
-    }
-
-    fn sync_external(&mut self) -> anyhow::Result<()> {
-        let now = Instant::now();
-        let target_us = self
-            .active
-            .as_ref()
-            .map(|active| active.estimated(now).as_micros() as u64)
-            .unwrap_or(0);
-        let Some(frame) = self.take_frame() else {
-            return Ok(());
-        };
-        if needs_seek(frame.pts_us, target_us) && self.last_seek.elapsed() > Duration::from_secs(1)
-        {
-            let path = self.decoder_key.clone().unwrap_or_default();
-            let path = path.split('@').next().unwrap_or("").to_string();
-            self.decoder = None;
-            self.decoder_key = None;
-            self.pending = None;
-            if !path.is_empty() {
-                let _ =
-                    self.ensure_decoder(&path, Duration::from_micros(target_us), 640, 360, true);
-            }
-            self.dropped += 1;
-            return Ok(());
-        }
-        if target_us > frame.pts_us.saturating_add(asciilarp::FRAME_PERIOD_US)
-            && target_us - frame.pts_us < SEEK_GAP_US
-        {
-            self.dropped += 1;
-            return Ok(());
-        }
-        if frame.pts_us > target_us.saturating_add(asciilarp::FRAME_PERIOD_US) {
-            self.pending = Some(frame);
-            return Ok(());
-        }
-        self.push_frame(&frame)?;
         Ok(())
     }
 
@@ -801,6 +795,7 @@ impl Engine {
             .as_ref()
             .map(|a| a.title.clone())
             .unwrap_or_default();
+        self.fit_grid_to_screen();
         if self.art_key.as_deref() != Some(artwork.as_str()) {
             match load_artwork(&artwork) {
                 Ok(image) => {

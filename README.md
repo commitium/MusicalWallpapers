@@ -89,6 +89,8 @@ mwp doctor
 
 `auto` uses accessible video frames when it has them, otherwise album art, otherwise the idle wallpaper. It does not ask you to switch modes. `video`, `music`, and `static` force one of those and do not invent a picture the source cannot provide.
 
+A video from mpv, VLC, or the browser is played at the same 16 FPS pace as `mwp play`. The decoder restarts only when that player jumps by more than two seconds, using a fast seek so the wallpaper does not stall. The grid widens to the monitor: 8px blocks on a 1920-wide screen are 240 columns, and the picture is scaled to the largest rectangle that fits, on 1080p, 1440p, and 4K.
+
 Priority when several players are active: an explicit `mwp play` or `media.local_video`, then mpv's IPC socket, then VLC over MPRIS, then the browser extension, then Spotify and other MPRIS players. A playing source outranks a paused one.
 
 Point mpv at the daemon with `--input-ipc-server=$XDG_RUNTIME_DIR/mpv/socket` or set `media.mpv_socket`. VLC's MPRIS interface is the one this project uses; on many Linux builds it is already enabled. Spotify is identified by its MPRIS identity and desktop entry. Artwork may be a `file://` URL or an `https://` JPEG/PNG (8 MiB cap, 5 second timeout).

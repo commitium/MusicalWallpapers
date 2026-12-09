@@ -404,39 +404,55 @@ pub fn place_on_canvas(src: &Raster, dst_w: u32, dst_h: u32, bg: Rgb) -> Result<
         rgb: vec![0u8; dst_w as usize * dst_h as usize * 3],
     };
     fill_rgb(&mut dst, bg);
-    let scale = (dst_w / src.width).min(dst_h / src.height);
-    if scale >= 1 {
-        let draw_w = src.width * scale;
-        let draw_h = src.height * scale;
-        let off_x = (dst_w - draw_w) / 2;
-        let off_y = (dst_h - draw_h) / 2;
-        for y in 0..draw_h {
-            let sy = y / scale;
-            for x in 0..draw_w {
-                let sx = x / scale;
-                let color = src.pixel(sx, sy).unwrap_or(bg);
-                put(&mut dst, off_x + x, off_y + y, color);
-            }
-        }
+    let (fit_w, fit_h) = fit_inside(src.width, src.height, dst_w, dst_h);
+    let integer = (dst_w / src.width).min(dst_h / src.height);
+    // An integer scale keeps every block the same size. Use it when it still
+    // covers the screen. A 1080p monitor is not an integer multiple of a
+    // 960px grid, and stopping at 1x leaves the picture in a small rectangle.
+    let integer_w = u64::from(src.width).saturating_mul(u64::from(integer));
+    let integer_h = u64::from(src.height).saturating_mul(u64::from(integer));
+    let use_integer = integer >= 1
+        && integer_w <= u64::from(u32::MAX)
+        && integer_h <= u64::from(u32::MAX)
+        && integer_w * 100 >= u64::from(fit_w) * 92
+        && integer_h * 100 >= u64::from(fit_h) * 92;
+    let (draw_w, draw_h, scale) = if use_integer {
+        (integer_w as u32, integer_h as u32, Some(integer))
     } else {
-        let (draw_w, draw_h) = fit_inside(src.width, src.height, dst_w, dst_h);
-        let off_x = (dst_w - draw_w) / 2;
-        let off_y = (dst_h - draw_h) / 2;
-        for y in 0..draw_h {
-            let sy = (y as u64 * src.height as u64) / draw_h as u64;
-            for x in 0..draw_w {
-                let sx = (x as u64 * src.width as u64) / draw_w as u64;
-                let color = src
-                    .pixel(
-                        sx.min(src.width as u64 - 1) as u32,
-                        sy.min(src.height as u64 - 1) as u32,
-                    )
-                    .unwrap_or(bg);
-                put(&mut dst, off_x + x, off_y + y, color);
-            }
+        (fit_w, fit_h, None)
+    };
+    let off_x = (dst_w - draw_w) / 2;
+    let off_y = (dst_h - draw_h) / 2;
+    for y in 0..draw_h {
+        for x in 0..draw_w {
+            let (sx, sy) = if let Some(scale) = scale {
+                (x / scale, y / scale)
+            } else {
+                (
+                    ((x as u64 * src.width as u64) / draw_w as u64).min(src.width as u64 - 1)
+                        as u32,
+                    ((y as u64 * src.height as u64) / draw_h as u64).min(src.height as u64 - 1)
+                        as u32,
+                )
+            };
+            let color = src.pixel(sx, sy).unwrap_or(bg);
+            put(&mut dst, off_x + x, off_y + y, color);
         }
     }
     Ok(dst)
+}
+
+/// Columns that fill `canvas_w` at the configured block size, and never fewer
+/// than the user's setting. A 1920-wide screen with 8px blocks uses 240
+/// columns so the grid is the width of the monitor instead of a 960px inset.
+pub fn display_columns(canvas_w: u32, block_w: u32, configured: u32) -> u32 {
+    let block = block_w.max(1);
+    let fitted = (canvas_w / block).clamp(16, MAX_COLUMNS);
+    let mut columns = fitted.max(configured.max(16)).min(MAX_COLUMNS);
+    while columns > 16 && columns as u64 * u64::from(block) > MAX_RASTER_EDGE {
+        columns -= 1;
+    }
+    columns
 }
 
 /// Draw `src` once per monitor, letterboxed, into a virtual framebuffer.
@@ -779,6 +795,27 @@ mod tests {
         assert!((reactive_gain(0.25) - (0.82 + 0.18 * 0.5)).abs() < 1e-5);
         assert!(!gain_changed(0.90, 0.91));
         assert!(gain_changed(0.80, 0.90));
+    }
+
+    #[test]
+    fn small_grid_is_scaled_up_to_fill_the_monitor() {
+        let src = Raster {
+            width: 100,
+            height: 50,
+            rgb: solid(100, 50, Rgb::new(200, 10, 10)),
+        };
+        let placed = place_on_canvas(&src, 190, 100, Rgb::BLACK).unwrap();
+        assert_eq!(placed.pixel(8, 50), Some(Rgb::new(200, 10, 10)));
+        assert_eq!(placed.pixel(180, 50), Some(Rgb::new(200, 10, 10)));
+        assert!(placed.width == 190 && placed.height == 100);
+    }
+
+    #[test]
+    fn display_columns_track_the_monitor() {
+        assert_eq!(display_columns(1920, 8, 120), 240);
+        assert_eq!(display_columns(2560, 8, 120), 320);
+        assert_eq!(display_columns(3840, 8, 120), 480);
+        assert_eq!(display_columns(800, 8, 120), 120);
     }
 
     #[test]
