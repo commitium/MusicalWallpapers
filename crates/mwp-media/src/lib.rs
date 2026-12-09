@@ -26,8 +26,10 @@ pub use choose::{
 };
 pub use decode::{ffmpeg_args, resolve_youtube, DecoderHandle, DecoderMsg, RawFrame};
 pub use download::{download_path, DownloadPoll, VideoDownload};
-pub use mpris::{poll_mpris, poll_mpris_address, MprisError, MprisSnapshot};
-pub use mpv::{poll_mpv, MpvError, MpvSnapshot};
+pub use mpris::{
+    pause_playing, poll_mpris, poll_mpris_address, resume_players, MprisError, MprisSnapshot,
+};
+pub use mpv::{poll_mpv, set_paused, MpvError, MpvSnapshot};
 pub use probe::{probe_command_output, probe_path, Probe, ProbeError};
 pub use soundtrack::Soundtrack;
 pub use source::{classify_location, FrameSource, LocationKind};

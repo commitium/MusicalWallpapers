@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::Context;
 use asciilarp::Settings;
 use clap::{Parser, Subcommand, ValueEnum};
 use mwp::client::{exchange, status};
@@ -78,6 +77,11 @@ enum Command {
         /// Play the file's audio track. Off unless you pass this flag.
         #[arg(long)]
         audio: bool,
+        /// Loop the file. On by default. Pass --no-loop to play once.
+        #[arg(long = "loop", default_value_t = true, action = clap::ArgAction::SetTrue, overrides_with = "no_loop")]
+        loop_playback: bool,
+        #[arg(long, action = clap::ArgAction::SetTrue, overrides_with = "loop_playback")]
+        no_loop: bool,
     },
     /// Chrome/Firefox native messaging host. Forwards metadata to the daemon.
     BrowserHost,
@@ -217,11 +221,17 @@ fn run() -> anyhow::Result<ExitCode> {
             })?;
             println!("wrote {count} asciiLarp frame(s) to {}", output.display());
         }
-        Command::Play { target, audio } => {
+        Command::Play {
+            target,
+            audio,
+            loop_playback,
+            no_loop,
+        } => {
             let target = play_target(&target)?;
             let response = exchange(&Request::Play {
                 path: target.clone(),
                 audio,
+                loop_playback: loop_playback && !no_loop,
             })?;
             if !response.ok {
                 return Err(anyhow::anyhow!(response.error));

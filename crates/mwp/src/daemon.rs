@@ -25,9 +25,10 @@ use mwp_core::{
 use mwp_display::{connect, BackendKind, ConnectOptions, Wallpaper};
 use mwp_media::{
     browser_is_fresh, browser_player, choose, classify_location, decode_dimensions, download_path,
-    load_artwork, poll_mpris, poll_mpv, probe_path, resolve_youtube, AudioMonitor, AudioState,
-    Candidates, Chosen, DecoderHandle, DecoderMsg, DownloadPoll, ExplicitPlay, FrameSource,
-    MediaKind, Playback, PlayerSnapshot, Probe, RankSource, RawFrame, Soundtrack, VideoDownload,
+    load_artwork, pause_playing, poll_mpris, poll_mpv, probe_path, resolve_youtube, resume_players,
+    set_paused, AudioMonitor, AudioState, Candidates, Chosen, DecoderHandle, DecoderMsg,
+    DownloadPoll, ExplicitPlay, FrameSource, MediaKind, Playback, PlayerSnapshot, Probe,
+    RankSource, RawFrame, Soundtrack, VideoDownload,
 };
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag as signal_flag;
@@ -141,6 +142,12 @@ struct Engine {
     play_audio: bool,
     soundtrack: Option<Soundtrack>,
     soundtrack_for: Option<String>,
+    loop_playback: bool,
+    browser_hold: bool,
+    held_download: bool,
+    held_mpris: Vec<String>,
+    held_mpv: Option<PathBuf>,
+    resume_at: Option<Duration>,
 }
 
 pub fn serve(config_path: Option<&Path>) -> anyhow::Result<()> {
@@ -345,6 +352,12 @@ impl Engine {
             play_audio: false,
             soundtrack: None,
             soundtrack_for: None,
+            loop_playback: true,
+            browser_hold: false,
+            held_download: false,
+            held_mpris: Vec::new(),
+            held_mpv: None,
+            resume_at: None,
         })
     }
 
@@ -599,8 +612,14 @@ impl Engine {
         let (src_w, src_h) = video_size.unwrap_or((640, 360));
         let external = !matches!(source, RankSource::Explicit);
         let starting = self.decoder.is_none();
-        let start = if starting && external {
-            estimated
+        let start = if starting {
+            if let Some(at) = self.resume_at.take() {
+                at
+            } else if external {
+                estimated
+            } else {
+                Duration::from_micros(self.held_pts.unwrap_or(0))
+            }
         } else {
             Duration::from_micros(self.held_pts.unwrap_or(0))
         };
@@ -740,10 +759,13 @@ impl Engine {
             .unwrap_or(DownloadPoll::Failed("download missing".into()));
         match poll {
             DownloadPoll::Running => {
-                self.message = format!("downloading {title} with yt-dlp (paused)");
+                self.hold_players_for_download();
+                self.message =
+                    format!("downloading {title} with yt-dlp (paused until it finishes)");
                 Ok(RemotePrep::Paused)
             }
             DownloadPoll::Ready(path) => {
+                self.release_held_players();
                 self.download = None;
                 self.downloaded.push((url, path.clone()));
                 self.explicit = Some(path.clone());
@@ -756,6 +778,7 @@ impl Engine {
                 Ok(RemotePrep::Path(path.display().to_string()))
             }
             DownloadPoll::Failed(err) => {
+                self.release_held_players();
                 self.download = None;
                 self.download_failed = Some(url);
                 self.message = format!("yt-dlp download failed ({err}); streaming");
@@ -765,6 +788,37 @@ impl Engine {
                 }
             }
         }
+    }
+
+    fn hold_players_for_download(&mut self) {
+        if self.held_download {
+            return;
+        }
+        self.resume_at = self
+            .active
+            .as_ref()
+            .map(|active| active.estimated(Instant::now()));
+        self.held_mpris = pause_playing();
+        if let Some(socket) = self.mpv_socket() {
+            if set_paused(&socket, true).is_ok() {
+                self.held_mpv = Some(socket);
+            }
+        }
+        self.browser_hold = true;
+        self.held_download = true;
+    }
+
+    fn release_held_players(&mut self) {
+        if !self.held_download {
+            return;
+        }
+        let names = std::mem::take(&mut self.held_mpris);
+        resume_players(&names);
+        if let Some(socket) = self.held_mpv.take() {
+            let _ = set_paused(&socket, false);
+        }
+        self.browser_hold = false;
+        self.held_download = false;
     }
 
     fn ytdlp_bin(&self) -> PathBuf {
@@ -896,6 +950,14 @@ impl Engine {
             Some(DecoderMsg::Ended) => {
                 self.decoder = None;
                 self.decoder_key = None;
+                self.pending = None;
+                self.held_pts = None;
+                self.soundtrack = None;
+                self.soundtrack_for = None;
+                if self.loop_playback && self.explicit.is_some() {
+                    self.message = "looping".into();
+                    return None;
+                }
                 if self.active.as_ref().map(|a| a.source) == Some(RankSource::Explicit) {
                     self.explicit = None;
                     self.active = None;
@@ -1104,6 +1166,7 @@ impl Engine {
                 ok: true,
                 error: String::new(),
                 status: Some(self.status()),
+                browser_hold: self.browser_hold,
             },
             Request::Stop => {
                 stop.store(true, Ordering::Relaxed);
@@ -1111,6 +1174,7 @@ impl Engine {
                     ok: true,
                     error: String::new(),
                     status: Some(self.status()),
+                    browser_hold: self.browser_hold,
                 }
             }
             Request::Reload => {
@@ -1119,6 +1183,7 @@ impl Engine {
                     ok: true,
                     error: String::new(),
                     status: Some(self.status()),
+                    browser_hold: self.browser_hold,
                 }
             }
             Request::SetMode { mode } => {
@@ -1130,11 +1195,17 @@ impl Engine {
                     ok: true,
                     error: String::new(),
                     status: Some(self.status()),
+                    browser_hold: self.browser_hold,
                 }
             }
-            Request::Play { path, audio } => {
+            Request::Play {
+                path,
+                audio,
+                loop_playback,
+            } => {
                 let remote = path.starts_with("http://") || path.starts_with("https://");
                 self.play_audio = audio;
+                self.loop_playback = loop_playback;
                 if !audio {
                     self.stop_soundtrack();
                 }
@@ -1158,6 +1229,7 @@ impl Engine {
                     ok: true,
                     error: String::new(),
                     status: Some(self.status()),
+                    browser_hold: self.browser_hold,
                 }
             }
             Request::BrowserUpdate { payload } => {
@@ -1167,6 +1239,7 @@ impl Engine {
                     ok: true,
                     error: String::new(),
                     status: Some(self.status()),
+                    browser_hold: self.browser_hold,
                 }
             }
         }

@@ -30,3 +30,19 @@ musicalWallpapersPost();
 setInterval(musicalWallpapersPost, 1000);
 document.addEventListener("play", musicalWallpapersPost, true);
 document.addEventListener("pause", musicalWallpapersPost, true);
+
+chrome.runtime.onMessage.addListener((message) => {
+  if (!message || typeof message.hold !== "boolean") {
+    return;
+  }
+  for (const video of document.querySelectorAll("video")) {
+    if (message.hold) {
+      video.pause();
+    } else {
+      const play = video.play();
+      if (play && typeof play.catch === "function") {
+        play.catch(() => {});
+      }
+    }
+  }
+});

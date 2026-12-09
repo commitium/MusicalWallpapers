@@ -92,8 +92,12 @@ pub fn ytdlp_download_args(output: &Path, url: &str) -> Vec<String> {
         "--no-playlist".into(),
         "--no-warnings".into(),
         "--no-progress".into(),
+        "-S".into(),
+        "+size,+res".into(),
         "-f".into(),
-        "b[height<=720]/bv*[height<=720]+ba/b".into(),
+        "b[filesize<=10M][height<=240]/b[filesize<=10M]/w[filesize<=10M]/b[height<=240]/w".into(),
+        "--max-filesize".into(),
+        "10M".into(),
         "--merge-output-format".into(),
         "mp4".into(),
         "-o".into(),
@@ -129,6 +133,8 @@ mod tests {
     fn download_command_writes_one_mp4_and_does_not_print_a_url() {
         let args = ytdlp_download_args(Path::new("/tmp/clip.mp4"), "https://youtu.be/abc");
         let joined = args.join(" ");
+        assert!(joined.contains("--max-filesize 10M"));
+        assert!(joined.contains("filesize<=10M"));
         assert!(joined.contains("--merge-output-format mp4"));
         assert!(joined.contains("-o /tmp/clip.mp4"));
         assert!(!args.iter().any(|arg| arg == "-g"));

@@ -28,6 +28,32 @@ pub struct MpvSnapshot {
     pub speed: f64,
 }
 
+pub fn set_paused(socket: &Path, paused: bool) -> Result<(), MpvError> {
+    if !socket.exists() {
+        return Err(MpvError::Unavailable);
+    }
+    let mut stream = UnixStream::connect(socket).map_err(|_| MpvError::Unavailable)?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .map_err(|err| MpvError::Io(err.to_string()))?;
+    let payload = json!({"command": ["set_property", "pause", paused], "request_id": 1});
+    use std::io::Write;
+    stream
+        .write_all(format!("{payload}\n").as_bytes())
+        .map_err(|err| MpvError::Io(err.to_string()))?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|err| MpvError::Io(err.to_string()))?;
+    let parsed: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+    if parsed.get("error").and_then(|v| v.as_str()) == Some("success") {
+        Ok(())
+    } else {
+        Err(MpvError::Io(line))
+    }
+}
+
 pub fn poll_mpv(socket: &Path) -> Result<Option<MpvSnapshot>, MpvError> {
     if !socket.exists() {
         return Err(MpvError::Unavailable);

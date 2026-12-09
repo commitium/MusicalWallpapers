@@ -294,6 +294,10 @@ pub struct BrowserUpdate {
     pub poster: String,
 }
 
+fn default_loop() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
@@ -307,6 +311,8 @@ pub enum Request {
         path: String,
         #[serde(default)]
         audio: bool,
+        #[serde(default = "default_loop")]
+        loop_playback: bool,
     },
     BrowserUpdate {
         payload: BrowserUpdate,
@@ -363,6 +369,9 @@ pub struct Response {
     pub error: String,
     #[serde(default)]
     pub status: Option<Status>,
+    /// Ask the browser extension to pause (`true`) or resume (`false`) the page video.
+    #[serde(default)]
+    pub browser_hold: bool,
 }
 
 pub fn encode_request(request: &Request) -> Result<String, Error> {
@@ -450,6 +459,7 @@ mod tests {
             ok: true,
             error: String::new(),
             status: Some(Status::stopped()),
+            browser_hold: false,
         };
         let encoded = encode_response(&response).unwrap();
         assert_eq!(decode_response(&encoded).unwrap(), response);

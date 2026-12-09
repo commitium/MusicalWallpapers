@@ -23,7 +23,12 @@ pub fn run() -> anyhow::Result<()> {
         while let Some((value, used)) = decode_native_message(&buf)? {
             buf.drain(..used);
             if let Ok(update) = serde_json::from_value::<BrowserUpdate>(value) {
-                let _ = exchange(&Request::BrowserUpdate { payload: update });
+                if let Ok(response) = exchange(&Request::BrowserUpdate { payload: update }) {
+                    let _ = write_message(
+                        &mut io::stdout(),
+                        &serde_json::json!({ "hold": response.browser_hold }),
+                    );
+                }
             }
         }
         if buf.len() > 2 * 1024 * 1024 {

@@ -27,6 +27,61 @@ pub struct MprisSnapshot {
     pub players: Vec<PlayerSnapshot>,
 }
 
+/// Pause every MPRIS player that is currently playing. Returns the bus names
+/// that were paused so they can be resumed.
+pub fn pause_playing() -> Vec<String> {
+    let Ok(conn) = Connection::session() else {
+        return Vec::new();
+    };
+    let Ok(bus) = DBusProxy::new(&conn) else {
+        return Vec::new();
+    };
+    let Ok(names) = bus.list_names() else {
+        return Vec::new();
+    };
+    let mut paused = Vec::new();
+    for name in names {
+        let name = name.to_string();
+        if !name.starts_with("org.mpris.MediaPlayer2.") {
+            continue;
+        }
+        let Ok(player) = Proxy::new(
+            &conn,
+            name.as_str(),
+            "/org/mpris/MediaPlayer2",
+            "org.mpris.MediaPlayer2.Player",
+        ) else {
+            continue;
+        };
+        let status: String = player.get_property("PlaybackStatus").unwrap_or_default();
+        if status != "Playing" {
+            continue;
+        }
+        if player.call_noreply("Pause", &()).is_ok() {
+            drop(player);
+            paused.push(name);
+        }
+    }
+    paused
+}
+
+pub fn resume_players(names: &[String]) {
+    let Ok(conn) = Connection::session() else {
+        return;
+    };
+    for name in names {
+        let Ok(player) = Proxy::new(
+            &conn,
+            name.as_str(),
+            "/org/mpris/MediaPlayer2",
+            "org.mpris.MediaPlayer2.Player",
+        ) else {
+            continue;
+        };
+        let _ = player.call_noreply("Play", &());
+    }
+}
+
 pub fn poll_mpris() -> Result<MprisSnapshot, MprisError> {
     let conn = Connection::session().map_err(|err| MprisError::Bus(err.to_string()))?;
     poll_connection(&conn)

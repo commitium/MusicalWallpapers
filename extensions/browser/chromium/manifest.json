@@ -3,7 +3,7 @@
   "name": "MusicalWallpapers",
   "version": "0.1.0",
   "description": "Report HTML5 playback state to the MusicalWallpapers daemon. Does not capture frames.",
-  "permissions": ["nativeMessaging"],
+  "permissions": ["nativeMessaging", "tabs"],
   "host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "background.js"

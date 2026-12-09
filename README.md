@@ -89,7 +89,7 @@ mwp doctor
 
 `auto` uses accessible video frames when it has them, otherwise album art, otherwise the idle wallpaper. It does not ask you to switch modes. `video`, `music`, and `static` force one of those and do not invent a picture the source cannot provide.
 
-A video from mpv, VLC, the browser, or `mwp play` with a page URL is downloaded with yt-dlp first. The wallpaper stays paused while that download runs, then plays the finished file at 24 FPS. If yt-dlp cannot save the file, playback falls back to streaming. The decoder restarts only when the player jumps by more than two seconds. The grid widens to the monitor: 8px blocks on a 1920-wide screen are 240 columns, and the picture is scaled to the largest rectangle that fits, on 1080p, 1440p, and 4K.
+A video from mpv, VLC, the browser, or `mwp play` with a page URL is downloaded with yt-dlp first, preferring a file of 10MB or less. While that download runs, MusicalWallpapers pauses the player (mpv, MPRIS, or the browser tab if the extension is installed) and the wallpaper. When the file is ready it resumes the player and starts the file at that position so they stay together. Playback loops unless you pass `--no-loop`. If yt-dlp cannot save the file, playback falls back to streaming. The decoder restarts only when the player jumps by more than two seconds. The grid widens to the monitor: 8px blocks on a 1920-wide screen are 240 columns, and the picture is scaled to the largest rectangle that fits, on 1080p, 1440p, and 4K.
 
 Priority when several players are active: an explicit `mwp play` or `media.local_video`, then mpv's IPC socket, then VLC over MPRIS, then the browser extension, then Spotify and other MPRIS players. A playing source outranks a paused one.
 
