@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use asciilarp::FRAME_PERIOD_US;
+use asciilarp::frame_pts_us;
 
 #[derive(Debug, Clone)]
 pub struct RawFrame {
@@ -70,8 +70,7 @@ impl DecoderHandle {
     }
 
     pub fn next_pts_us(&self) -> u64 {
-        self.start_us
-            .saturating_add(FRAME_PERIOD_US.saturating_mul(self.consumed))
+        self.start_us.saturating_add(frame_pts_us(self.consumed))
     }
 
     pub fn notify_fd(&self) -> std::os::fd::RawFd {
@@ -134,7 +133,7 @@ pub fn ffmpeg_args(
     args.extend([
         "-an".into(),
         "-vf".into(),
-        format!("fps=16,scale={width}:{height}:flags=area"),
+        format!("fps=24,scale={width}:{height}:flags=area"),
         "-f".into(),
         "rawvideo".into(),
         "-pix_fmt".into(),
@@ -178,7 +177,7 @@ fn spawn_with_args(args: &[String], start: Duration) -> std::io::Result<DecoderH
                             width,
                             height,
                             rgb,
-                            pts_us: start_us.saturating_add(FRAME_PERIOD_US.saturating_mul(index)),
+                            pts_us: start_us.saturating_add(frame_pts_us(index)),
                         };
                         index += 1;
                         if tx.send(DecoderMsg::Frame(frame)).is_err() {
@@ -219,7 +218,7 @@ fn spawn_with_args(args: &[String], start: Duration) -> std::io::Result<DecoderH
 
 fn parse_scale(args: &[String]) -> (u32, u32) {
     for arg in args {
-        if let Some(rest) = arg.strip_prefix("fps=16,scale=") {
+        if let Some(rest) = arg.strip_prefix("fps=24,scale=") {
             let dims = rest.split(':').next().unwrap_or("");
             let mut parts = rest.split(':');
             let w: u32 = parts.next().unwrap_or("0").parse().unwrap_or(0);
@@ -306,7 +305,7 @@ mod tests {
         );
         let joined = args.join(" ");
         assert!(joined.contains("-an"));
-        assert!(joined.contains("fps=16"));
+        assert!(joined.contains("fps=24"));
         assert!(joined.contains("scale=320:180"));
         let ss_after = joined.find("-i /tmp/clip.mp4 -ss 3.000");
         assert!(ss_after.is_some(), "{joined}");

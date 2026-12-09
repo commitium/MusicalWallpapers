@@ -2,7 +2,7 @@
 //!
 //! Service managers (systemd and runit) run `mwp start --foreground`. A manual
 //! `mwp start` spawns that process in its own session. The loop sleeps on
-//! `poll` until the next 16 FPS deadline, an IPC client, or a decoded frame.
+//! `poll` until the next 24 FPS deadline, an IPC client, or a decoded frame.
 //! It does not busy-wait. ffmpeg is started with `-an`, so the daemon never
 //! plays the media's audio.
 
@@ -24,10 +24,10 @@ use mwp_core::{
 };
 use mwp_display::{connect, BackendKind, ConnectOptions, Wallpaper};
 use mwp_media::{
-    browser_is_fresh, browser_player, choose, classify_location, decode_dimensions, load_artwork,
-    poll_mpris, poll_mpv, probe_path, resolve_youtube, AudioMonitor, AudioState, Candidates,
-    Chosen, DecoderHandle, DecoderMsg, ExplicitPlay, FrameSource, MediaKind, Playback,
-    PlayerSnapshot, Probe, RankSource, RawFrame,
+    browser_is_fresh, browser_player, choose, classify_location, decode_dimensions, download_path,
+    load_artwork, poll_mpris, poll_mpv, probe_path, resolve_youtube, AudioMonitor, AudioState,
+    Candidates, Chosen, DecoderHandle, DecoderMsg, DownloadPoll, ExplicitPlay, FrameSource,
+    MediaKind, Playback, PlayerSnapshot, Probe, RankSource, RawFrame, VideoDownload,
 };
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag as signal_flag;
@@ -134,6 +134,9 @@ struct Engine {
     held_pts: Option<u64>,
     youtube: Option<(String, String)>,
     fitted: Option<(u32, u32)>,
+    download: Option<VideoDownload>,
+    download_failed: Option<String>,
+    downloaded: Vec<(String, PathBuf)>,
 }
 
 pub fn serve(config_path: Option<&Path>) -> anyhow::Result<()> {
@@ -331,6 +334,9 @@ impl Engine {
             held_pts: None,
             youtube: None,
             fitted: None,
+            download: None,
+            download_failed: None,
+            downloaded: Vec::new(),
         })
     }
 
@@ -574,9 +580,9 @@ impl Engine {
             self.message = format!("paused: {title}");
             return Ok(());
         }
-        let path = match self.resolve_frames(&frames)? {
-            Some(path) => path,
-            None => return Ok(()),
+        let path = match self.prepare_remote(&frames, &title)? {
+            RemotePrep::Paused => return Ok(()),
+            RemotePrep::Path(path) => path,
         };
         let (src_w, src_h) = video_size.unwrap_or((640, 360));
         let external = !matches!(source, RankSource::Explicit);
@@ -638,6 +644,91 @@ impl Engine {
         self.pending = None;
         self.held_pts = None;
         self.ensure_decoder(path, target, src_w, src_h)
+    }
+
+    fn prepare_remote(&mut self, frames: &FrameSource, title: &str) -> anyhow::Result<RemotePrep> {
+        let remote = match frames {
+            FrameSource::YouTube(url) | FrameSource::Http(url) => Some(url.clone()),
+            FrameSource::File(path) => return Ok(RemotePrep::Path(path.clone())),
+            FrameSource::Unavailable(reason) => {
+                self.message = reason.clone();
+                return Ok(RemotePrep::Paused);
+            }
+            FrameSource::None => return Ok(RemotePrep::Paused),
+        };
+        let Some(url) = remote else {
+            return Ok(RemotePrep::Paused);
+        };
+        if let Some((_, path)) = self.downloaded.iter().find(|(page, _)| page == &url) {
+            return Ok(RemotePrep::Path(path.display().to_string()));
+        }
+        if self.download_failed.as_deref() == Some(url.as_str()) {
+            return match self.resolve_frames(frames)? {
+                Some(path) => Ok(RemotePrep::Path(path)),
+                None => Ok(RemotePrep::Paused),
+            };
+        }
+        if !self.ytdlp {
+            self.message = "yt-dlp is not installed; streaming instead".into();
+            return match self.resolve_frames(frames)? {
+                Some(path) => Ok(RemotePrep::Path(path)),
+                None => Ok(RemotePrep::Paused),
+            };
+        }
+        if self.download.as_ref().map(VideoDownload::url) != Some(url.as_str()) {
+            let output = download_path(&paths::runtime_dir().join("downloads"), &url);
+            match VideoDownload::spawn(self.ytdlp_bin().as_path(), &url, &output) {
+                Ok(job) => self.download = Some(job),
+                Err(err) => {
+                    self.download_failed = Some(url);
+                    self.message = format!("yt-dlp: {err}");
+                    return match self.resolve_frames(frames)? {
+                        Some(path) => Ok(RemotePrep::Path(path)),
+                        None => Ok(RemotePrep::Paused),
+                    };
+                }
+            }
+        }
+        let poll = self
+            .download
+            .as_mut()
+            .map(VideoDownload::poll)
+            .unwrap_or(DownloadPoll::Failed("download missing".into()));
+        match poll {
+            DownloadPoll::Running => {
+                self.message = format!("downloading {title} with yt-dlp (paused)");
+                Ok(RemotePrep::Paused)
+            }
+            DownloadPoll::Ready(path) => {
+                self.download = None;
+                self.downloaded.push((url, path.clone()));
+                self.explicit = Some(path.clone());
+                self.youtube = None;
+                self.decoder = None;
+                self.decoder_key = None;
+                self.pending = None;
+                self.held_pts = None;
+                self.message = "download finished, playing".into();
+                Ok(RemotePrep::Path(path.display().to_string()))
+            }
+            DownloadPoll::Failed(err) => {
+                self.download = None;
+                self.download_failed = Some(url);
+                self.message = format!("yt-dlp download failed ({err}); streaming");
+                match self.resolve_frames(frames)? {
+                    Some(path) => Ok(RemotePrep::Path(path)),
+                    None => Ok(RemotePrep::Paused),
+                }
+            }
+        }
+    }
+
+    fn ytdlp_bin(&self) -> PathBuf {
+        if self.config.media.yt_dlp.is_empty() {
+            PathBuf::from("yt-dlp")
+        } else {
+            PathBuf::from(&self.config.media.yt_dlp)
+        }
     }
 
     fn resolve_frames(&mut self, source: &FrameSource) -> anyhow::Result<Option<String>> {
@@ -742,7 +833,7 @@ impl Engine {
             return Ok(());
         }
         if let Some(frame) = self.take_frame() {
-            self.held_pts = Some(frame.pts_us.saturating_add(asciilarp::FRAME_PERIOD_US));
+            self.held_pts = Some(frame.pts_us.saturating_add(asciilarp::frame_pts_us(1)));
             self.push_frame(&frame)?;
             self.clock.advance();
         }
@@ -997,6 +1088,8 @@ impl Engine {
                 let remote = path.starts_with("http://") || path.starts_with("https://");
                 self.explicit = Some(PathBuf::from(&path));
                 self.youtube = None;
+                self.download = None;
+                self.download_failed = None;
                 self.mode = Mode::Auto;
                 self.decoder = None;
                 self.decoder_key = None;
@@ -1026,6 +1119,11 @@ impl Engine {
             }
         }
     }
+}
+
+enum RemotePrep {
+    Paused,
+    Path(String),
 }
 
 fn frames_available(source: &FrameSource, ytdlp: bool) -> bool {

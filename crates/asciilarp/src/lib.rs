@@ -9,14 +9,18 @@
 //! noise does not flicker the grid. There is no brightness-ramp alphabet and
 //! no dithering: dithering would change cells that did not really change.
 //!
-//! Animation that consumes these frames is fixed at [`FPS`] (16). The clock
+//! Animation that consumes these frames is fixed at [`FPS`] (24). The clock
 //! lives with playback; this crate only owns the picture.
 
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
-pub const FPS: u32 = 16;
-pub const FRAME_PERIOD_US: u64 = 1_000_000 / 16;
+pub const FPS: u32 = 24;
+/// Media timestamp of frame `index` in microseconds. 24 frames land on 1 second.
+pub fn frame_pts_us(index: u64) -> u64 {
+    index.saturating_mul(1_000_000) / u64::from(FPS)
+}
+pub const FRAME_PERIOD_US: u64 = 1_000_000 / 24;
 /// U+2588 FULL BLOCK. asciiLarp uses this character and no other glyph.
 pub const FULL_BLOCK: char = '\u{2588}';
 

@@ -4,7 +4,7 @@ Native Linux dynamic wallpapers, drawn in a rendering style called asciiLarp, fo
 
 asciiLarp rebuilds each picture as a grid of solid full-block cells. The glyph is U+2588 FULL BLOCK (`█`) in 24-bit color. There is no brightness alphabet (` .:-=+*#@`) and no dithering. Block size and column count are configurable. The grid keeps the source aspect ratio. A cell keeps its previous color until a channel moves by more than `temporal_threshold`, so compression noise does not flicker.
 
-Animation is fixed at **16 frames per second**. That rate is not a setting. One second divides evenly into 62 500 microsecond periods.
+Animation is fixed at **24 frames per second**. That rate is not a setting.
 
 The program is a small Rust daemon, `mwp`. It is not a browser and it does not collect telemetry. Video is decoded locally with ffmpeg, with audio decoding turned off (`-an`), so MusicalWallpapers does not play the media's sound.
 
@@ -12,7 +12,7 @@ The program is a small Rust daemon, `mwp`. It is not a browser and it does not c
 
 ![asciiLarp of a still image](docs/examples/album-ascii.png)
 
-Eight frames of the same pattern, one after another. The moving bars are the 16 FPS sampling, not a brightness ramp.
+Eight frames of the same pattern, one after another. The moving bars are the 24 FPS sampling, not a brightness ramp.
 
 ![asciiLarp frame sheet](docs/examples/sheet.png)
 
@@ -23,7 +23,7 @@ These were run in this tree with `cargo test` and by rendering a local file:
 - asciiLarp grid math, 24-bit output, aspect ratio, temporal hysteresis, and the rule that a music-mode brightness pulse is not written back into the grid.
 - ANSI output uses truecolor `ESC[38;2;R;G;Bm` and the full-block character only.
 - `mwp render` turns a local video into PNG frames with ffmpeg. Consecutive frames of a moving test pattern differ. A contact sheet is `sheet.png`.
-- A headless daemon (`display.backend = "headless"`) plays `media.local_video`, writes PPM frames, and spaces them out. The integration test requires at least 250 ms between the early frames and the later ones, which is the 16 FPS sleep rather than a tight dump.
+- A headless daemon (`display.backend = "headless"`) plays `media.local_video`, writes PPM frames, and spaces them out. The integration test checks that frames are not dumped as fast as ffmpeg can write them.
 - The X11 backend paints the root window. Under Xvfb, a red/blue split was read back with `GetImage` and the channels were not swapped. That is the same root-pixmap path i3 leaves visible. i3 itself was not started.
 - An MPRIS client was pointed at a private `dbus-daemon` and a fake VLC player. Playback status, title, position, and a YouTube page URL were read. No frames were pulled from the bus.
 - An mpv JSON IPC client was exercised against a mock socket.
@@ -51,7 +51,7 @@ These paths are in the tree and were not exercised against the real services:
 - Frames from MPRIS. The bus has metadata and a position, not pictures.
 - Page capture, `blob:` URLs, and Media Source Extensions. If the only address is a blob, the daemon says so and does not read pixels.
 - GPU rendering. A frame is a few thousand solid rectangles. They are filled on the CPU into a shared-memory or X image buffer. There is no Vulkan or EGL path.
-- Changing the animation rate. It is 16 FPS.
+- Changing the animation rate. It is 24 FPS.
 - Playing or duplicating the media's audio.
 - Telemetry.
 - A hard dependency on systemd. The binary does not link libsystemd. If `NOTIFY_SOCKET` is set it sends `READY=1` itself, which is optional. runit and a plain shell are enough.
@@ -89,7 +89,7 @@ mwp doctor
 
 `auto` uses accessible video frames when it has them, otherwise album art, otherwise the idle wallpaper. It does not ask you to switch modes. `video`, `music`, and `static` force one of those and do not invent a picture the source cannot provide.
 
-A video from mpv, VLC, or the browser is played at the same 16 FPS pace as `mwp play`. The decoder restarts only when that player jumps by more than two seconds, using a fast seek so the wallpaper does not stall. The grid widens to the monitor: 8px blocks on a 1920-wide screen are 240 columns, and the picture is scaled to the largest rectangle that fits, on 1080p, 1440p, and 4K.
+A video from mpv, VLC, the browser, or `mwp play` with a page URL is downloaded with yt-dlp first. The wallpaper stays paused while that download runs, then plays the finished file at 24 FPS. If yt-dlp cannot save the file, playback falls back to streaming. The decoder restarts only when the player jumps by more than two seconds. The grid widens to the monitor: 8px blocks on a 1920-wide screen are 240 columns, and the picture is scaled to the largest rectangle that fits, on 1080p, 1440p, and 4K.
 
 Priority when several players are active: an explicit `mwp play` or `media.local_video`, then mpv's IPC socket, then VLC over MPRIS, then the browser extension, then Spotify and other MPRIS players. A playing source outranks a paused one.
 
@@ -151,7 +151,7 @@ The host only forwards the JSON the content script already built. It is not a fr
 | Path | Role |
 | --- | --- |
 | `crates/asciilarp` | asciiLarp renderer |
-| `crates/mwp-core` | config, 16 FPS clock, IPC types |
+| `crates/mwp-core` | config, 24 FPS clock, IPC types |
 | `crates/mwp-media` | ffprobe, ffmpeg, MPRIS, mpv IPC, artwork, PipeWire tap |
 | `crates/mwp-display` | X11 root pixmap, Wayland layer shell, headless PPM |
 | `crates/mwp` | `mwp` daemon and CLI |

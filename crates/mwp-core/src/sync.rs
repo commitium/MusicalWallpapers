@@ -1,14 +1,14 @@
-//! 16 FPS playback clock.
+//! 24 FPS playback clock.
 //!
-//! asciiLarp animation is exactly 16 frames per second. One second divides
-//! evenly into 62_500 microsecond periods, so the schedule does not drift
-//! from rounding a repeating fraction.
+//! asciiLarp animation is 24 frames per second. 24 does not divide a
+//! microsecond evenly, so deadlines are `index * 1_000_000_000 / 24`
+//! nanoseconds. Frame 24 starts at exactly one second.
 //!
 //! A frame is outdated once the next frame's deadline has arrived. Callers
 //! discard those frames instead of queuing them. Sleep until [`FrameClock::deadline`]
 //! when the next frame is still in the future; nothing here spins.
 
-use asciilarp::{FPS, FRAME_PERIOD_US};
+use asciilarp::FPS;
 use std::time::{Duration, Instant};
 
 pub const SEEK_GAP_US: u64 = 500_000;
@@ -32,7 +32,7 @@ impl FrameClock {
     }
 
     pub fn period() -> Duration {
-        Duration::from_micros(FRAME_PERIOD_US)
+        Duration::from_nanos(1_000_000_000 / u64::from(FPS))
     }
 
     pub fn fps() -> u32 {
@@ -40,13 +40,13 @@ impl FrameClock {
     }
 
     pub fn deadline(&self) -> Instant {
-        self.origin + Duration::from_micros(FRAME_PERIOD_US.saturating_mul(self.index))
+        self.origin + Duration::from_nanos(deadline_ns(self.index))
     }
 
     /// Frames whose presentation window has already closed.
     pub fn frames_to_drop(&self, now: Instant) -> u64 {
-        let elapsed = now.saturating_duration_since(self.origin);
-        let due = (elapsed.as_micros() as u64) / FRAME_PERIOD_US;
+        let elapsed_ns = now.saturating_duration_since(self.origin).as_nanos() as u64;
+        let due = elapsed_ns.saturating_mul(u64::from(FPS)) / 1_000_000_000;
         due.saturating_sub(self.index)
     }
 
@@ -60,8 +60,12 @@ impl FrameClock {
     }
 }
 
+fn deadline_ns(index: u64) -> u64 {
+    index.saturating_mul(1_000_000_000) / u64::from(FPS)
+}
+
 pub fn frames_between(from_us: u64, to_us: u64) -> u64 {
-    to_us.saturating_sub(from_us) / FRAME_PERIOD_US
+    to_us.saturating_sub(from_us).saturating_mul(u64::from(FPS)) / 1_000_000
 }
 
 pub fn needs_seek(decoded_pts_us: u64, target_pts_us: u64) -> bool {

@@ -141,7 +141,7 @@ reactive = false
         if saw >= 2 && first_frames_at.is_none() {
             first_frames_at = Some(Instant::now());
         }
-        if saw >= 8 {
+        if saw >= 14 {
             enough_frames_at = Some(Instant::now());
             break;
         }
@@ -167,7 +167,7 @@ reactive = false
         "{body} {}",
         String::from_utf8_lossy(&status.stderr)
     );
-    assert!(body.contains("\"fps\": 16"), "{body}");
+    assert!(body.contains("\"fps\": 24"), "{body}");
     assert!(
         body.contains("\"effective\": \"video\"") || body.contains("\"effective\": \"idle\""),
         "{body}"
@@ -184,10 +184,10 @@ reactive = false
     let elapsed = enough_frames_at.expect("timed out waiting for frames")
         - first_frames_at.expect("no frames");
     assert!(
-        elapsed >= Duration::from_millis(250),
-        "frames arrived too quickly ({elapsed:?}); 16 FPS must sleep between frames"
+        elapsed >= Duration::from_millis(350),
+        "frames arrived too quickly ({elapsed:?}); 24 FPS must sleep between frames"
     );
-    assert!(saw >= 8, "expected several headless frames, saw {saw}");
+    assert!(saw >= 14, "expected several headless frames, saw {saw}");
     let latest = std::fs::read(frames.join("latest.ppm")).unwrap();
     assert!(latest.starts_with(b"P6\n"));
     let _ = std::fs::remove_dir_all(&root);

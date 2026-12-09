@@ -1,4 +1,4 @@
-//! Shared configuration, the 16 FPS playback clock, and the daemon IPC types.
+//! Shared configuration, the 24 FPS playback clock, and the daemon IPC types.
 //!
 //! Media detection, frame decoding, and display backends live in their own
 //! crates. This crate is the contract they meet at.
@@ -457,25 +457,22 @@ mod tests {
     #[test]
     fn clock_drops_only_frames_whose_window_has_ended() {
         let origin = Instant::now();
-        let period = Duration::from_micros(asciilarp::FRAME_PERIOD_US);
+        let opened = Duration::from_nanos(1_000_000_000 / 24 + 1);
         let mut clock = FrameClock::new(origin);
         assert_eq!(clock.frames_to_drop(origin), 0);
-        assert_eq!(
-            clock.frames_to_drop(origin + period - Duration::from_micros(1)),
-            0
-        );
-        assert_eq!(clock.frames_to_drop(origin + period), 1);
-        assert_eq!(clock.frames_to_drop(origin + period * 5), 5);
+        assert_eq!(clock.frames_to_drop(origin + FrameClock::period()), 0);
+        assert_eq!(clock.frames_to_drop(origin + opened), 1);
+        assert_eq!(clock.frames_to_drop(origin + opened * 5), 5);
         for _ in 0..5 {
             clock.advance();
         }
         assert_eq!(clock.index(), 5);
-        assert_eq!(clock.frames_to_drop(origin + period * 5), 0);
+        assert_eq!(clock.frames_to_drop(origin + opened * 5), 0);
         assert_eq!(
             clock.deadline(),
-            origin + Duration::from_micros(asciilarp::FRAME_PERIOD_US * 5)
+            origin + Duration::from_nanos(5 * 1_000_000_000 / 24)
         );
-        assert_eq!(frames_between(0, asciilarp::FRAME_PERIOD_US * 16), 16);
+        assert_eq!(frames_between(0, 1_000_000), 24);
         assert!(needs_seek(0, 600_000));
         assert!(!needs_seek(0, 100_000));
         assert!(needs_seek(1_000_000, 0));

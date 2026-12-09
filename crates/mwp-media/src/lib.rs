@@ -10,6 +10,7 @@ mod artwork;
 mod audio;
 mod choose;
 mod decode;
+mod download;
 mod mpris;
 mod mpv;
 mod probe;
@@ -23,6 +24,7 @@ pub use choose::{
     RankSource,
 };
 pub use decode::{ffmpeg_args, resolve_youtube, DecoderHandle, DecoderMsg, RawFrame};
+pub use download::{download_path, DownloadPoll, VideoDownload};
 pub use mpris::{poll_mpris, poll_mpris_address, MprisError, MprisSnapshot};
 pub use mpv::{poll_mpv, MpvError, MpvSnapshot};
 pub use probe::{probe_command_output, probe_path, Probe, ProbeError};
