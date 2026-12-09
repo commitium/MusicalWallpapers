@@ -223,9 +223,24 @@ pub fn spawn_background(config: Option<PathBuf>) -> anyhow::Result<()> {
     if let Some(path) = &config {
         cmd.arg("--config").arg(path);
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let log_path = paths::log_path();
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    cmd.stdin(Stdio::null());
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        if let Ok(err_file) = file.try_clone() {
+            cmd.stdout(Stdio::from(file)).stderr(Stdio::from(err_file));
+        } else {
+            cmd.stdout(Stdio::from(file)).stderr(Stdio::null());
+        }
+    } else {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
     // SAFETY: setsid(2) is async-signal-safe and runs in the forked child
     // before exec, which is the contract of pre_exec.
     unsafe {
@@ -242,12 +257,18 @@ pub fn spawn_background(config: Option<PathBuf>) -> anyhow::Result<()> {
             return Ok(());
         }
         if let Some(status) = child.try_wait()? {
-            return Err(anyhow!("daemon exited before it was ready ({status})"));
+            return Err(anyhow!(
+                "daemon exited before it was ready ({status}). log: {}",
+                log_path.display()
+            ));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = child.kill();
-    Err(anyhow!("timed out waiting for the daemon socket"))
+    Err(anyhow!(
+        "timed out waiting for the daemon socket. log: {}",
+        log_path.display()
+    ))
 }
 
 pub fn stop_daemon(missing_ok: bool) -> anyhow::Result<()> {
