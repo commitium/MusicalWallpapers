@@ -446,14 +446,22 @@ impl Engine {
     fn refresh_media(&mut self, now: Instant) {
         let mut candidates = Candidates::default();
         if let Some(path) = &self.explicit {
-            match probe_path(path) {
-                Ok(probe) => {
-                    candidates.explicit = Some(ExplicitPlay {
-                        path: path.display().to_string(),
-                        probe,
-                    });
+            let text = path.to_string_lossy().into_owned();
+            if text.starts_with("http://") || text.starts_with("https://") {
+                candidates.explicit = Some(ExplicitPlay {
+                    path: text,
+                    probe: None,
+                });
+            } else {
+                match probe_path(path) {
+                    Ok(probe) => {
+                        candidates.explicit = Some(ExplicitPlay {
+                            path: text,
+                            probe: Some(probe),
+                        });
+                    }
+                    Err(err) => self.message = format!("cannot read {text}: {err}"),
                 }
-                Err(err) => self.message = format!("cannot read {}: {err}", path.display()),
             }
         }
         if let Some(socket) = self.mpv_socket() {
@@ -986,14 +994,21 @@ impl Engine {
                 }
             }
             Request::Play { path } => {
-                self.explicit = Some(PathBuf::from(path));
+                let remote = path.starts_with("http://") || path.starts_with("https://");
+                self.explicit = Some(PathBuf::from(&path));
+                self.youtube = None;
                 self.mode = Mode::Auto;
                 self.decoder = None;
                 self.decoder_key = None;
                 self.pending = None;
                 self.idle_done = false;
+                self.media_key.clear();
                 self.last_poll = Instant::now() - Duration::from_secs(10);
-                self.message = "playing a local file".into();
+                self.message = if remote {
+                    "resolving the page with yt-dlp".into()
+                } else {
+                    "playing a local file".into()
+                };
                 Response {
                     ok: true,
                     error: String::new(),
@@ -1075,6 +1090,10 @@ fn accept_clients(
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
+                // A nonblocking listener accepts nonblocking sockets. The
+                // request read then returns EAGAIN and the client sees
+                // "resource temporarily unavailable" with no reply.
+                let _ = stream.set_nonblocking(false);
                 let _ = handle_client(stream, engine, stop, reload);
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,

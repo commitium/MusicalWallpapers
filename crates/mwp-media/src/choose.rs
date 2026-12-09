@@ -60,7 +60,8 @@ pub struct PlayerSnapshot {
 #[derive(Debug, Clone)]
 pub struct ExplicitPlay {
     pub path: String,
-    pub probe: Probe,
+    /// `None` means `path` is a page or media URL, classified by `classify_location`.
+    pub probe: Option<Probe>,
 }
 
 #[derive(Debug, Default)]
@@ -113,11 +114,32 @@ fn rank(player: &PlayerSnapshot) -> (u8, u8) {
 }
 
 fn explicit_player(explicit: &ExplicitPlay) -> Option<PlayerSnapshot> {
+    if explicit.probe.is_none() {
+        let frames = classify_location(&explicit.path, &explicit.path);
+        let kind = match &frames {
+            FrameSource::YouTube(_) | FrameSource::Http(_) | FrameSource::File(_) => {
+                MediaKind::Video
+            }
+            FrameSource::Unavailable(_) | FrameSource::None => return None,
+        };
+        return Some(PlayerSnapshot {
+            source: RankSource::Explicit,
+            player: "mwp play".into(),
+            title: explicit.path.clone(),
+            playback: Playback::Playing,
+            kind,
+            frames,
+            artwork: None,
+            position: None,
+            rate: 1.0,
+            video_size: None,
+        });
+    }
     let title = Path::new(&explicit.path)
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| explicit.path.clone());
-    let (kind, frames, artwork) = match &explicit.probe {
+    let (kind, frames, artwork) = match explicit.probe.as_ref()? {
         Probe::Video { .. } => (
             MediaKind::Video,
             FrameSource::File(explicit.path.clone()),
@@ -273,15 +295,29 @@ mod tests {
     }
 
     #[test]
+    fn explicit_youtube_url_is_video() {
+        let chosen = choose(&Candidates {
+            explicit: Some(ExplicitPlay {
+                path: "https://www.youtube.com/watch?v=abc".into(),
+                probe: None,
+            }),
+            ..Candidates::default()
+        })
+        .unwrap();
+        assert!(matches!(chosen.player.frames, FrameSource::YouTube(_)));
+        assert_eq!(chosen.player.kind, MediaKind::Video);
+    }
+
+    #[test]
     fn explicit_file_beats_spotify() {
         let chosen = choose(&Candidates {
             explicit: Some(ExplicitPlay {
                 path: "/tmp/clip.mp4".into(),
-                probe: Probe::Video {
+                probe: Some(Probe::Video {
                     width: 32,
                     height: 18,
                     duration: Some(Duration::from_secs(1)),
-                },
+                }),
             }),
             mpris: vec![player(
                 RankSource::Spotify,

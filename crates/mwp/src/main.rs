@@ -72,8 +72,8 @@ enum Command {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Ask a running daemon to play a local file.
-    Play { path: PathBuf },
+    /// Play a local file, or a YouTube / direct media URL.
+    Play { target: String },
     /// Chrome/Firefox native messaging host. Forwards metadata to the daemon.
     BrowserHost,
 }
@@ -212,19 +212,33 @@ fn run() -> anyhow::Result<ExitCode> {
             })?;
             println!("wrote {count} asciiLarp frame(s) to {}", output.display());
         }
-        Command::Play { path } => {
-            let path = path.canonicalize().context("opening the file to play")?;
+        Command::Play { target } => {
+            let target = play_target(&target)?;
             let response = exchange(&Request::Play {
-                path: path.display().to_string(),
+                path: target.clone(),
             })?;
             if !response.ok {
                 return Err(anyhow::anyhow!(response.error));
             }
-            println!("playing {}", path.display());
+            println!("playing {target}");
         }
         Command::BrowserHost => mwp::browser_host::run()?,
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn play_target(raw: &str) -> anyhow::Result<String> {
+    let target = raw.trim();
+    if target.starts_with("http://") || target.starts_with("https://") {
+        return Ok(target.to_string());
+    }
+    let path = PathBuf::from(target);
+    if !path.is_file() {
+        return Err(anyhow::anyhow!(
+            "{target} is not a file. To wallpaper the YouTube tab, pass its page URL, for example mwp play 'https://www.youtube.com/watch?v=…'"
+        ));
+    }
+    Ok(path.canonicalize()?.display().to_string())
 }
 
 fn apply_overrides(
