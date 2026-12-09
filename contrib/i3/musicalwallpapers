@@ -1,0 +1,13 @@
+#!/bin/sh
+# Launch MusicalWallpapers from i3. i3 does not expand $HOME and does not
+# keep stderr, so this script resolves the path and writes a log.
+mkdir -p "${HOME}/.local/state/musicalwallpapers"
+LOG="${HOME}/.local/state/musicalwallpapers/i3.log"
+BIN="${HOME}/MusicalWallpapers/target/release/mwp"
+exec >>"${LOG}" 2>&1
+echo "---- $(date) ----"
+if [ ! -x "${BIN}" ]; then
+    echo "mwp is not built at ${BIN}"
+    exit 1
+fi
+exec "${BIN}" start
