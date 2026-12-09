@@ -1,0 +1,1143 @@
+//! Foreground daemon loop.
+//!
+//! Service managers (systemd and runit) run `mwp start --foreground`. A manual
+//! `mwp start` spawns that process in its own session. The loop sleeps on
+//! `poll` until the next 16 FPS deadline, an IPC client, or a decoded frame.
+//! It does not busy-wait. ffmpeg is started with `-an`, so the daemon never
+//! plays the media's audio.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Context};
+use asciilarp::{cover_crop, place_on_canvas, AsciiLarp, Frame, Raster, FPS};
+use mwp_core::{
+    needs_seek, BrowserUpdate, Config, EffectiveMode, FrameClock, Mode, Request, Response, Status,
+    SEEK_GAP_US,
+};
+use mwp_display::{connect, BackendKind, ConnectOptions, Wallpaper};
+use mwp_media::{
+    browser_is_fresh, browser_player, choose, classify_location, decode_dimensions, load_artwork,
+    poll_mpris, poll_mpv, probe_path, resolve_youtube, AudioMonitor, AudioState, Candidates,
+    Chosen, DecoderHandle, DecoderMsg, ExplicitPlay, FrameSource, MediaKind, Playback,
+    PlayerSnapshot, Probe, RankSource, RawFrame,
+};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::flag as signal_flag;
+
+use crate::client::exchange;
+use crate::paths::{self, pid_alive, read_pid};
+use crate::which;
+
+struct Active {
+    player: String,
+    title: String,
+    kind: MediaKind,
+    frames: FrameSource,
+    artwork: Option<String>,
+    position: Duration,
+    observed_at: Instant,
+    rate: f64,
+    playback: Playback,
+    video_size: Option<(u32, u32)>,
+    source: RankSource,
+}
+
+impl Active {
+    fn from_player(player: PlayerSnapshot, now: Instant) -> Self {
+        Self {
+            player: player.player,
+            title: player.title,
+            kind: player.kind,
+            frames: player.frames,
+            artwork: player.artwork,
+            position: player.position.unwrap_or(Duration::ZERO),
+            observed_at: now,
+            rate: if player.rate.is_finite() && player.rate > 0.0 {
+                player.rate
+            } else {
+                1.0
+            },
+            playback: player.playback,
+            video_size: player.video_size,
+            source: player.source,
+        }
+    }
+
+    fn note_timing(
+        &mut self,
+        reported: Option<Duration>,
+        now: Instant,
+        rate: f64,
+        playback: Playback,
+    ) {
+        if rate.is_finite() && rate > 0.0 {
+            self.rate = rate;
+        }
+        self.playback = playback;
+        let Some(reported) = reported else {
+            return;
+        };
+        let estimated = self.estimated(now);
+        let delta = estimated.abs_diff(reported);
+        if delta > Duration::from_millis(250) || playback != Playback::Playing {
+            self.position = reported;
+            self.observed_at = now;
+        }
+    }
+
+    fn estimated(&self, now: Instant) -> Duration {
+        if self.playback != Playback::Playing {
+            return self.position;
+        }
+        let elapsed = now.saturating_duration_since(self.observed_at);
+        self.position.saturating_add(elapsed.mul_f64(self.rate))
+    }
+
+    fn key(&self) -> String {
+        format!("{}:{}:{:?}", self.player, self.title, self.source)
+    }
+}
+
+struct Engine {
+    config: Config,
+    config_path: Option<PathBuf>,
+    mode: Mode,
+    renderer: AsciiLarp,
+    backend: Box<dyn Wallpaper>,
+    explicit: Option<PathBuf>,
+    active: Option<Active>,
+    browser: Option<(BrowserUpdate, Instant)>,
+    decoder: Option<DecoderHandle>,
+    decoder_key: Option<String>,
+    pending: Option<RawFrame>,
+    clock: FrameClock,
+    presented: u64,
+    dropped: u64,
+    last_poll: Instant,
+    last_seek: Instant,
+    art_key: Option<String>,
+    art_drawn: Option<String>,
+    idle_done: bool,
+    message: String,
+    audio: AudioMonitor,
+    media_key: String,
+    fullscreen_paused: bool,
+    ytdlp: bool,
+    held_pts: Option<u64>,
+    youtube: Option<(String, String)>,
+}
+
+pub fn serve(config_path: Option<&Path>) -> anyhow::Result<()> {
+    let (config, stored) = crate::load(config_path)?;
+    let mut engine = Engine::start(config, stored)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let reload = Arc::new(AtomicBool::new(false));
+    signal_flag::register(SIGTERM, Arc::clone(&stop))?;
+    signal_flag::register(SIGINT, Arc::clone(&stop))?;
+    signal_flag::register(SIGHUP, Arc::clone(&reload))?;
+    sd_notify_ready();
+    eprintln!(
+        "mwp: MusicalWallpapers daemon ready ({})",
+        engine.backend.name()
+    );
+    let listener = bind_listener()?;
+    write_pid()?;
+    while !stop.load(Ordering::Relaxed) {
+        if reload.swap(false, Ordering::Relaxed) {
+            engine.reload();
+        }
+        let timeout = engine.timeout();
+        let mut polls = Vec::new();
+        polls.push(libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        if let Some(decoder) = engine.decoder.as_ref() {
+            polls.push(libc::pollfd {
+                fd: decoder.notify_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        if let Some(fd) = engine.backend.poll_fd() {
+            polls.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        poll_wait(&mut polls, timeout)?;
+        if polls
+            .first()
+            .is_some_and(|item| item.revents & libc::POLLIN != 0)
+        {
+            accept_clients(&listener, &mut engine, &stop, &reload);
+        }
+        if let Some(decoder) = engine.decoder.as_mut() {
+            decoder.drain_notify();
+        }
+        engine.backend.dispatch().ok();
+        engine.tick()?;
+    }
+    engine.shutdown();
+    let _ = std::fs::remove_file(paths::socket_path());
+    let _ = std::fs::remove_file(paths::pid_path());
+    eprintln!("mwp: stopped");
+    Ok(())
+}
+
+pub fn spawn_background(config: Option<PathBuf>) -> anyhow::Result<()> {
+    if daemon_alive() {
+        return Err(anyhow!(
+            "MusicalWallpapers is already running (pid {})",
+            read_pid().unwrap_or(0)
+        ));
+    }
+    let exe = std::env::current_exe().context("finding the mwp executable")?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("start").arg("--foreground");
+    if let Some(path) = &config {
+        cmd.arg("--config").arg(path);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid(2) is async-signal-safe and runs in the forked child
+    // before exec, which is the contract of pre_exec.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().context("spawning the daemon")?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if daemon_alive() {
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            return Err(anyhow!("daemon exited before it was ready ({status})"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    Err(anyhow!("timed out waiting for the daemon socket"))
+}
+
+pub fn stop_daemon(missing_ok: bool) -> anyhow::Result<()> {
+    if !daemon_alive() {
+        if missing_ok {
+            return Ok(());
+        }
+        return Err(anyhow!("MusicalWallpapers is not running"));
+    }
+    let _ = exchange(&Request::Stop);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if !daemon_alive() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if let Some(pid) = read_pid() {
+        unsafe {
+            libc::kill(pid as i32, libc::SIGTERM);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    if daemon_alive() {
+        if let Some(pid) = read_pid() {
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(paths::socket_path());
+    let _ = std::fs::remove_file(paths::pid_path());
+    Ok(())
+}
+
+fn daemon_alive() -> bool {
+    read_pid().is_some_and(pid_alive) && paths::socket_path().exists()
+}
+
+impl Engine {
+    fn start(config: Config, config_path: Option<PathBuf>) -> anyhow::Result<Self> {
+        let renderer = AsciiLarp::new(config.asciilarp.clone())?;
+        let background = config.asciilarp.background_rgb()?;
+        let headless = if config.display.headless_dir.is_empty() {
+            paths::runtime_dir().join("frames")
+        } else {
+            PathBuf::from(&config.display.headless_dir)
+        };
+        std::fs::create_dir_all(paths::runtime_dir())?;
+        let backend = connect(ConnectOptions {
+            kind: map_backend(config.display.backend),
+            headless_dir: Some(headless),
+            background,
+        })?;
+        let explicit = {
+            let path = config.media.local_video.trim();
+            if path.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(path))
+            }
+        };
+        let ytdlp = which(if config.media.yt_dlp.is_empty() {
+            "yt-dlp"
+        } else {
+            &config.media.yt_dlp
+        })
+        .is_some()
+            || which("yt-dlp").is_some();
+        Ok(Self {
+            mode: config.mode.default,
+            config,
+            config_path,
+            renderer,
+            backend,
+            explicit,
+            active: None,
+            browser: None,
+            decoder: None,
+            decoder_key: None,
+            pending: None,
+            clock: FrameClock::new(Instant::now()),
+            presented: 0,
+            dropped: 0,
+            last_poll: Instant::now() - Duration::from_secs(10),
+            last_seek: Instant::now() - Duration::from_secs(10),
+            art_key: None,
+            art_drawn: None,
+            idle_done: false,
+            message: String::new(),
+            audio: AudioMonitor::off(),
+            media_key: String::new(),
+            fullscreen_paused: false,
+            ytdlp,
+            held_pts: None,
+            youtube: None,
+        })
+    }
+
+    fn reload(&mut self) {
+        let Some(path) = &self.config_path else {
+            self.message = "no config file to reload".into();
+            return;
+        };
+        match crate::load(Some(path)) {
+            Ok((config, _)) => {
+                if let Err(err) = self.renderer.set_settings(config.asciilarp.clone()) {
+                    self.message = format!("reload rejected asciiLarp settings: {err}");
+                    return;
+                }
+                let backend_changed = config.display.backend != self.config.display.backend;
+                self.config = config;
+                self.message = if backend_changed {
+                    "reloaded config; restart to change the display backend".into()
+                } else {
+                    "reloaded config".into()
+                };
+                self.idle_done = false;
+                eprintln!("mwp: {}", self.message);
+            }
+            Err(err) => {
+                self.message = format!("reload failed: {err}");
+                eprintln!("mwp: {}", self.message);
+            }
+        }
+    }
+
+    fn timeout(&self) -> Duration {
+        let poll = self.config.poll_interval();
+        if self.fullscreen_paused
+            || self.active.as_ref().map(|a| a.playback) == Some(Playback::Paused)
+        {
+            return poll;
+        }
+        if self.effective() == EffectiveMode::Video && self.decoder.is_some() {
+            let now = Instant::now();
+            if self.clock.frames_to_drop(now) > 0 {
+                return Duration::from_millis(20);
+            }
+            let deadline = self.clock.deadline();
+            if deadline <= now {
+                return Duration::from_millis(5);
+            }
+            return (deadline - now).min(poll);
+        }
+        if self.effective() == EffectiveMode::Music && self.config.audio.reactive {
+            let deadline = self.clock.deadline();
+            let now = Instant::now();
+            if deadline > now {
+                return (deadline - now).min(poll);
+            }
+            return Duration::from_millis(5);
+        }
+        poll
+    }
+
+    fn tick(&mut self) -> anyhow::Result<()> {
+        let now = Instant::now();
+        if now.saturating_duration_since(self.last_poll) >= self.config.poll_interval() {
+            self.refresh_media(now);
+            self.last_poll = now;
+        }
+        if self.config.display.pause_on_fullscreen && self.backend.fullscreen().unwrap_or(false) {
+            if !self.fullscreen_paused {
+                self.held_pts = self
+                    .pending
+                    .as_ref()
+                    .map(|frame| frame.pts_us)
+                    .or_else(|| self.decoder.as_ref().map(|decoder| decoder.next_pts_us()));
+                self.decoder = None;
+                self.decoder_key = None;
+                self.pending = None;
+                self.fullscreen_paused = true;
+                self.message = "paused while a window is fullscreen".into();
+            }
+            return Ok(());
+        }
+        if self.fullscreen_paused {
+            self.fullscreen_paused = false;
+            self.clock.reset(Instant::now());
+            self.message.clear();
+        }
+        match self.effective() {
+            EffectiveMode::Video => self.drive_video()?,
+            EffectiveMode::Music => self.drive_music()?,
+            EffectiveMode::Idle => self.drive_idle()?,
+        }
+        Ok(())
+    }
+
+    fn effective(&self) -> EffectiveMode {
+        let (frames, art) = match &self.active {
+            Some(active) if active.playback != Playback::Stopped => (
+                frames_available(&active.frames, self.ytdlp),
+                active.artwork.is_some() || matches!(active.kind, MediaKind::Audio),
+            ),
+            _ => (false, false),
+        };
+        // Audio with no artwork still has nothing to draw in music mode.
+        let art = art
+            && self
+                .active
+                .as_ref()
+                .and_then(|a| a.artwork.as_ref())
+                .is_some();
+        mwp_core::resolve_mode(self.mode, frames, art)
+    }
+
+    fn refresh_media(&mut self, now: Instant) {
+        let mut candidates = Candidates::default();
+        if let Some(path) = &self.explicit {
+            match probe_path(path) {
+                Ok(probe) => {
+                    candidates.explicit = Some(ExplicitPlay {
+                        path: path.display().to_string(),
+                        probe,
+                    });
+                }
+                Err(err) => self.message = format!("cannot read {}: {err}", path.display()),
+            }
+        }
+        if let Some(socket) = self.mpv_socket() {
+            if let Ok(Some(snap)) = poll_mpv(&socket) {
+                let kind = if snap.video_format.is_some() {
+                    MediaKind::Video
+                } else {
+                    MediaKind::Audio
+                };
+                let frames = if kind == MediaKind::Video {
+                    classify_location(&snap.path, &snap.path)
+                } else {
+                    FrameSource::None
+                };
+                candidates.mpv = Some(PlayerSnapshot {
+                    source: RankSource::Mpv,
+                    player: "mpv".into(),
+                    title: snap.title,
+                    playback: if snap.paused {
+                        Playback::Paused
+                    } else {
+                        Playback::Playing
+                    },
+                    kind,
+                    frames,
+                    artwork: None,
+                    position: snap.position,
+                    rate: snap.speed,
+                    video_size: None,
+                });
+            }
+        }
+        if let Ok(snapshot) = poll_mpris() {
+            candidates.mpris = snapshot.players;
+        }
+        if let Some((update, at)) = &self.browser {
+            let stale = Duration::from_millis(self.config.media.browser_stale_ms);
+            if browser_is_fresh(now.saturating_duration_since(*at), stale) {
+                let size = if update.video_width > 0 && update.video_height > 0 {
+                    Some((update.video_width, update.video_height))
+                } else {
+                    None
+                };
+                candidates.browser = browser_player(
+                    &update.kind,
+                    &update.title,
+                    &update.page_url,
+                    &update.current_src,
+                    update.paused,
+                    Some(Duration::from_millis(update.current_time_ms)),
+                    &update.poster,
+                    size,
+                );
+            }
+        }
+        let chosen: Option<Chosen> = choose(&candidates);
+        let Some(chosen) = chosen else {
+            if self.active.is_some() {
+                self.active = None;
+                self.decoder = None;
+                self.decoder_key = None;
+                self.pending = None;
+                self.idle_done = false;
+            }
+            return;
+        };
+        let mut next = Active::from_player(chosen.player, now);
+        if let Some(previous) = &self.active {
+            if previous.key() == next.key() {
+                next.position = previous.position;
+                next.observed_at = previous.observed_at;
+                let rate = next.rate;
+                let playback = next.playback;
+                let reported = chosen_position(&candidates, &next);
+                next.note_timing(reported, now, rate, playback);
+            }
+        }
+        if next.key() != self.media_key {
+            self.renderer.reset();
+            self.media_key = next.key();
+            self.art_key = None;
+            self.art_drawn = None;
+            self.idle_done = false;
+            self.decoder = None;
+            self.decoder_key = None;
+            self.pending = None;
+            self.clock.reset(now);
+            self.held_pts = None;
+        }
+        self.active = Some(next);
+    }
+
+    fn drive_video(&mut self) -> anyhow::Result<()> {
+        self.idle_done = false;
+        let Some((frames, playback, title, video_size, source, estimated)) =
+            self.active.as_ref().map(|active| {
+                (
+                    active.frames.clone(),
+                    active.playback,
+                    active.title.clone(),
+                    active.video_size,
+                    active.source,
+                    active.estimated(Instant::now()),
+                )
+            })
+        else {
+            return Ok(());
+        };
+        if playback == Playback::Paused {
+            self.message = format!("paused: {title}");
+            return Ok(());
+        }
+        let path = match self.resolve_frames(&frames)? {
+            Some(path) => path,
+            None => return Ok(()),
+        };
+        let (src_w, src_h) = video_size.unwrap_or((640, 360));
+        let external = !matches!(source, RankSource::Explicit) && estimated > Duration::ZERO;
+        let start = if external {
+            estimated
+        } else {
+            Duration::from_micros(self.held_pts.unwrap_or(0))
+        };
+        self.ensure_decoder(&path, start, src_w, src_h, external)?;
+        self.message = format!("video: {title}");
+        if external {
+            self.sync_external()?;
+        } else {
+            self.pace_local()?;
+        }
+        Ok(())
+    }
+
+    fn resolve_frames(&mut self, source: &FrameSource) -> anyhow::Result<Option<String>> {
+        match source {
+            FrameSource::File(path) => Ok(Some(path.clone())),
+            FrameSource::Http(url) => Ok(Some(url.clone())),
+            FrameSource::YouTube(page) => {
+                if let Some((cached, url)) = &self.youtube {
+                    if cached == page {
+                        return Ok(Some(url.clone()));
+                    }
+                }
+                if !self.ytdlp {
+                    self.message = "YouTube frames need yt-dlp on PATH".into();
+                    return Ok(None);
+                }
+                let binary = if self.config.media.yt_dlp.is_empty() {
+                    PathBuf::from("yt-dlp")
+                } else {
+                    PathBuf::from(&self.config.media.yt_dlp)
+                };
+                match resolve_youtube(&binary, page) {
+                    Ok(url) => {
+                        self.youtube = Some((page.clone(), url.clone()));
+                        Ok(Some(url))
+                    }
+                    Err(err) => {
+                        self.message = format!("yt-dlp: {err}");
+                        Ok(None)
+                    }
+                }
+            }
+            FrameSource::Unavailable(reason) => {
+                self.message = reason.clone();
+                Ok(None)
+            }
+            FrameSource::None => Ok(None),
+        }
+    }
+
+    fn ensure_decoder(
+        &mut self,
+        path: &str,
+        start: Duration,
+        src_w: u32,
+        src_h: u32,
+        external: bool,
+    ) -> anyhow::Result<()> {
+        let same_path = self.decoder.is_some() && self.decoder_key.as_deref() == Some(path);
+        if same_path && !external {
+            return Ok(());
+        }
+        if same_path && external && self.last_seek.elapsed() < Duration::from_secs(1) {
+            return Ok(());
+        }
+        if same_path && external {
+            let decoded = self
+                .pending
+                .as_ref()
+                .map(|frame| frame.pts_us)
+                .unwrap_or_else(|| {
+                    self.decoder
+                        .as_ref()
+                        .map(|decoder| decoder.next_pts_us())
+                        .unwrap_or(0)
+                });
+            if !needs_seek(decoded, start.as_micros() as u64) {
+                return Ok(());
+            }
+        }
+        let probed = if path.starts_with("http://") || path.starts_with("https://") {
+            None
+        } else {
+            probe_path(Path::new(path)).ok()
+        };
+        let (w, h) = match probed {
+            Some(Probe::Video { width, height, .. }) => {
+                decode_dimensions(width, height, self.renderer.settings())?
+            }
+            _ => decode_dimensions(src_w, src_h, self.renderer.settings())?,
+        };
+        match DecoderHandle::spawn(Path::new(path), start, w, h) {
+            Ok(handle) => {
+                self.decoder = Some(handle);
+                self.decoder_key = Some(path.to_string());
+                self.pending = None;
+                self.clock.reset(Instant::now());
+                self.last_seek = Instant::now();
+                self.held_pts = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.message = format!("ffmpeg: {err}");
+                Ok(())
+            }
+        }
+    }
+
+    fn pace_local(&mut self) -> anyhow::Result<()> {
+        if self.presented == 0 {
+            // ffmpeg's startup is not part of the animation clock. Starting
+            // here keeps the opening frames instead of dropping them.
+            self.clock.reset(Instant::now());
+        }
+        let now = Instant::now();
+        while self.clock.frames_to_drop(now) > 0 {
+            if self.take_frame().is_some() {
+                self.clock.advance();
+                self.dropped += 1;
+            } else {
+                break;
+            }
+        }
+        if Instant::now() + Duration::from_millis(2) < self.clock.deadline()
+            && self.clock.index() > 0
+        {
+            return Ok(());
+        }
+        if let Some(frame) = self.take_frame() {
+            self.held_pts = Some(frame.pts_us.saturating_add(asciilarp::FRAME_PERIOD_US));
+            self.push_frame(&frame)?;
+            self.clock.advance();
+        }
+        Ok(())
+    }
+
+    fn sync_external(&mut self) -> anyhow::Result<()> {
+        let now = Instant::now();
+        let target_us = self
+            .active
+            .as_ref()
+            .map(|active| active.estimated(now).as_micros() as u64)
+            .unwrap_or(0);
+        let Some(frame) = self.take_frame() else {
+            return Ok(());
+        };
+        if needs_seek(frame.pts_us, target_us) && self.last_seek.elapsed() > Duration::from_secs(1)
+        {
+            let path = self.decoder_key.clone().unwrap_or_default();
+            let path = path.split('@').next().unwrap_or("").to_string();
+            self.decoder = None;
+            self.decoder_key = None;
+            self.pending = None;
+            if !path.is_empty() {
+                let _ =
+                    self.ensure_decoder(&path, Duration::from_micros(target_us), 640, 360, true);
+            }
+            self.dropped += 1;
+            return Ok(());
+        }
+        if target_us > frame.pts_us.saturating_add(asciilarp::FRAME_PERIOD_US)
+            && target_us - frame.pts_us < SEEK_GAP_US
+        {
+            self.dropped += 1;
+            return Ok(());
+        }
+        if frame.pts_us > target_us.saturating_add(asciilarp::FRAME_PERIOD_US) {
+            self.pending = Some(frame);
+            return Ok(());
+        }
+        self.push_frame(&frame)?;
+        Ok(())
+    }
+
+    fn take_frame(&mut self) -> Option<RawFrame> {
+        if let Some(frame) = self.pending.take() {
+            return Some(frame);
+        }
+        let decoder = self.decoder.as_mut()?;
+        match decoder.try_recv() {
+            Some(DecoderMsg::Frame(frame)) => Some(frame),
+            Some(DecoderMsg::Ended) => {
+                self.decoder = None;
+                self.decoder_key = None;
+                if self.active.as_ref().map(|a| a.source) == Some(RankSource::Explicit) {
+                    self.explicit = None;
+                    self.active = None;
+                    self.idle_done = false;
+                    self.message = "playback ended".into();
+                }
+                None
+            }
+            Some(DecoderMsg::Error(err)) => {
+                self.message = format!("ffmpeg: {err}");
+                self.decoder = None;
+                self.decoder_key = None;
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn push_frame(&mut self, frame: &RawFrame) -> anyhow::Result<()> {
+        let view = Frame::new(frame.width, frame.height, &frame.rgb)?;
+        self.renderer.push(view)?;
+        let raster = self.renderer.raster()?;
+        self.backend.present(&raster)?;
+        self.presented += 1;
+        Ok(())
+    }
+
+    fn drive_music(&mut self) -> anyhow::Result<()> {
+        self.decoder = None;
+        self.decoder_key = None;
+        self.pending = None;
+        let Some(artwork) = self
+            .active
+            .as_ref()
+            .and_then(|active| active.artwork.clone())
+        else {
+            self.message = "music mode: no artwork".into();
+            return Ok(());
+        };
+        let title = self
+            .active
+            .as_ref()
+            .map(|a| a.title.clone())
+            .unwrap_or_default();
+        if self.art_key.as_deref() != Some(artwork.as_str()) {
+            match load_artwork(&artwork) {
+                Ok(image) => {
+                    self.renderer.reset();
+                    let view = Frame::new(image.width, image.height, &image.rgb)?;
+                    self.renderer.push(view)?;
+                    self.art_key = Some(artwork.clone());
+                }
+                Err(err) => {
+                    self.message = format!("artwork: {err}");
+                    return Ok(());
+                }
+            }
+        }
+        if self.config.audio.reactive {
+            if matches!(self.audio.state(), AudioState::Off) {
+                self.audio = AudioMonitor::start();
+            }
+        } else if !matches!(self.audio.state(), AudioState::Off) {
+            self.audio = AudioMonitor::off();
+        }
+        let reactive =
+            self.config.audio.reactive && matches!(self.audio.state(), AudioState::Active);
+        let gain = if reactive {
+            asciilarp::reactive_gain(self.audio.rms())
+        } else {
+            1.0
+        };
+        let now = Instant::now();
+        let fresh = self.art_drawn.as_deref() != Some(artwork.as_str());
+        if fresh || (reactive && now >= self.clock.deadline()) {
+            let raster = self.renderer.raster_with_gain(gain)?;
+            self.backend.present(&raster)?;
+            self.presented += 1;
+            self.art_drawn = Some(artwork);
+            if reactive {
+                self.clock.advance();
+                if self.clock.frames_to_drop(Instant::now()) > 2 {
+                    self.clock.reset(Instant::now());
+                }
+            }
+        }
+        self.message = format!("music: {title}");
+        Ok(())
+    }
+
+    fn drive_idle(&mut self) -> anyhow::Result<()> {
+        self.decoder = None;
+        self.decoder_key = None;
+        self.pending = None;
+        if !matches!(self.audio.state(), AudioState::Off) {
+            self.audio = AudioMonitor::off();
+        }
+        if self.idle_done {
+            return Ok(());
+        }
+        self.apply_idle()?;
+        self.idle_done = true;
+        if self.message.is_empty() {
+            self.message = "idle".into();
+        }
+        Ok(())
+    }
+
+    fn apply_idle(&mut self) -> anyhow::Result<()> {
+        if !self.config.idle.restore_command.trim().is_empty() {
+            self.backend.hide()?;
+            let command = self.config.idle.restore_command.clone();
+            let status = Command::new("sh").arg("-c").arg(&command).status();
+            match status {
+                Ok(status) if status.success() => {
+                    self.message = "idle: restore command finished".into();
+                }
+                Ok(status) => self.message = format!("idle restore command exited {status}"),
+                Err(err) => self.message = format!("idle restore command failed: {err}"),
+            }
+            return Ok(());
+        }
+        let wallpaper = self.config.idle.wallpaper.trim().to_string();
+        if wallpaper.is_empty() {
+            self.message = "idle wallpaper is not configured".into();
+            return Ok(());
+        }
+        let image = load_artwork(&wallpaper)?;
+        let mut raster = Raster {
+            width: image.width,
+            height: image.height,
+            rgb: image.rgb,
+        };
+        if let Some((canvas_w, canvas_h)) = self.backend.canvas_size() {
+            let background = self.config.asciilarp.background_rgb()?;
+            raster = match self.config.idle.wallpaper_fit {
+                mwp_core::WallpaperFit::Fill => cover_crop(&raster, canvas_w, canvas_h)?,
+                mwp_core::WallpaperFit::Center
+                    if raster.width <= canvas_w && raster.height <= canvas_h =>
+                {
+                    place_on_canvas(&raster, canvas_w, canvas_h, background)?
+                }
+                mwp_core::WallpaperFit::Fit | mwp_core::WallpaperFit::Center => raster,
+            };
+        }
+        self.backend.present(&raster)?;
+        self.message = "idle".into();
+        Ok(())
+    }
+
+    fn shutdown(&mut self) {
+        self.decoder = None;
+        let _ = self.apply_idle();
+    }
+
+    fn mpv_socket(&self) -> Option<PathBuf> {
+        if !self.config.media.mpv_socket.is_empty() {
+            let path = PathBuf::from(&self.config.media.mpv_socket);
+            return path.exists().then_some(path);
+        }
+        let mut candidates = Vec::new();
+        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+            candidates.push(PathBuf::from(&runtime).join("mpv/socket"));
+            candidates.push(PathBuf::from(&runtime).join("mpv.sock"));
+        }
+        candidates.push(PathBuf::from("/tmp/mpv-socket"));
+        candidates.into_iter().find(|path| path.exists())
+    }
+
+    fn status(&self) -> Status {
+        let (player, title, kind, frames) = match &self.active {
+            Some(active) => (
+                active.player.clone(),
+                active.title.clone(),
+                active.kind.as_str().to_string(),
+                format!("{:?}", active.frames),
+            ),
+            None => (String::new(), String::new(), "none".into(), String::new()),
+        };
+        Status {
+            running: true,
+            pid: std::process::id(),
+            mode: self.mode.as_str().to_string(),
+            effective: self.effective().as_str().to_string(),
+            backend: self.backend.name().to_string(),
+            media_player: player,
+            media_title: title,
+            media_kind: kind,
+            frame_source: frames,
+            frames_presented: self.presented,
+            frames_dropped: self.dropped,
+            fps: FPS,
+            monitors: self.backend.monitor_count() as u32,
+            fullscreen_paused: self.fullscreen_paused,
+            audio_reactive: self.audio.label(),
+            message: self.message.clone(),
+        }
+    }
+
+    fn handle(&mut self, request: Request, stop: &AtomicBool, reload: &AtomicBool) -> Response {
+        match request {
+            Request::Status => Response {
+                ok: true,
+                error: String::new(),
+                status: Some(self.status()),
+            },
+            Request::Stop => {
+                stop.store(true, Ordering::Relaxed);
+                Response {
+                    ok: true,
+                    error: String::new(),
+                    status: Some(self.status()),
+                }
+            }
+            Request::Reload => {
+                reload.store(true, Ordering::Relaxed);
+                Response {
+                    ok: true,
+                    error: String::new(),
+                    status: Some(self.status()),
+                }
+            }
+            Request::SetMode { mode } => {
+                self.mode = mode;
+                self.idle_done = false;
+                self.renderer.reset();
+                self.message = format!("mode set to {mode}");
+                Response {
+                    ok: true,
+                    error: String::new(),
+                    status: Some(self.status()),
+                }
+            }
+            Request::Play { path } => {
+                self.explicit = Some(PathBuf::from(path));
+                self.mode = Mode::Auto;
+                self.decoder = None;
+                self.decoder_key = None;
+                self.pending = None;
+                self.idle_done = false;
+                self.last_poll = Instant::now() - Duration::from_secs(10);
+                self.message = "playing a local file".into();
+                Response {
+                    ok: true,
+                    error: String::new(),
+                    status: Some(self.status()),
+                }
+            }
+            Request::BrowserUpdate { payload } => {
+                self.browser = Some((payload, Instant::now()));
+                self.last_poll = Instant::now() - Duration::from_secs(10);
+                Response {
+                    ok: true,
+                    error: String::new(),
+                    status: Some(self.status()),
+                }
+            }
+        }
+    }
+}
+
+fn frames_available(source: &FrameSource, ytdlp: bool) -> bool {
+    match source {
+        FrameSource::File(_) | FrameSource::Http(_) => true,
+        FrameSource::YouTube(_) => ytdlp,
+        FrameSource::None | FrameSource::Unavailable(_) => false,
+    }
+}
+
+fn chosen_position(candidates: &Candidates, active: &Active) -> Option<Duration> {
+    let players = candidates
+        .mpris
+        .iter()
+        .chain(candidates.mpv.iter())
+        .chain(candidates.browser.iter());
+    for player in players {
+        if player.player == active.player && player.title == active.title {
+            return player.position;
+        }
+    }
+    if active.source == RankSource::Explicit {
+        return None;
+    }
+    None
+}
+
+fn map_backend(kind: mwp_core::BackendKind) -> BackendKind {
+    match kind {
+        mwp_core::BackendKind::Auto => BackendKind::Auto,
+        mwp_core::BackendKind::Wayland => BackendKind::Wayland,
+        mwp_core::BackendKind::X11 => BackendKind::X11,
+        mwp_core::BackendKind::Headless => BackendKind::Headless,
+    }
+}
+
+fn bind_listener() -> anyhow::Result<UnixListener> {
+    let path = paths::socket_path();
+    if let Some(pid) = read_pid() {
+        if pid_alive(pid) {
+            return Err(anyhow!("daemon already running with pid {pid}"));
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    let listener =
+        UnixListener::bind(&path).with_context(|| format!("binding {}", path.display()))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+fn write_pid() -> anyhow::Result<()> {
+    std::fs::write(paths::pid_path(), format!("{}\n", std::process::id()))?;
+    Ok(())
+}
+
+fn accept_clients(
+    listener: &UnixListener,
+    engine: &mut Engine,
+    stop: &AtomicBool,
+    reload: &AtomicBool,
+) {
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = handle_client(stream, engine, stop, reload);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => break,
+        }
+    }
+}
+
+fn handle_client(
+    stream: UnixStream,
+    engine: &mut Engine,
+    stop: &AtomicBool,
+    reload: &AtomicBool,
+) -> anyhow::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(1))).ok();
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let request = mwp_core::decode_request(&line).unwrap_or(Request::Status);
+    let response = engine.handle(request, stop, reload);
+    let mut stream = reader.into_inner();
+    let body = mwp_core::encode_response(&response)?;
+    stream.write_all(format!("{body}\n").as_bytes())?;
+    Ok(())
+}
+
+fn poll_wait(fds: &mut [libc::pollfd], timeout: Duration) -> anyhow::Result<()> {
+    let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+    loop {
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+        return Ok(());
+    }
+}
+
+fn sd_notify_ready() {
+    let Ok(raw) = std::env::var("NOTIFY_SOCKET") else {
+        return;
+    };
+    if raw.is_empty() {
+        return;
+    }
+    let socket = match UnixDatagram::unbound() {
+        Ok(socket) => socket,
+        Err(_) => return,
+    };
+    let addr = if let Some(name) = raw.strip_prefix('@') {
+        SocketAddr::from_abstract_name(name).ok()
+    } else {
+        SocketAddr::from_pathname(Path::new(&raw)).ok()
+    };
+    if let Some(addr) = addr {
+        let _ = socket.send_to_addr(b"READY=1\n", &addr);
+    }
+}

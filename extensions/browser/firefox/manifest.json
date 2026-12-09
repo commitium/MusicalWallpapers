@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "MusicalWallpapers",
+  "version": "0.1.0",
+  "description": "Report HTML5 playback state to the MusicalWallpapers daemon. Does not capture frames.",
+  "permissions": ["nativeMessaging"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "musicalwallpapers@commitium.github.io",
+      "strict_min_version": "115.0"
+    }
+  }
+}

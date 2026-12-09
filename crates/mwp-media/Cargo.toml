@@ -1,0 +1,21 @@
+[package]
+name = "mwp-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Media detection and frame acquisition for MusicalWallpapers"
+publish = false
+
+[dependencies]
+asciilarp.workspace = true
+image.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
