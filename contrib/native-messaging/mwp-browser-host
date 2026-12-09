@@ -1,0 +1,4 @@
+#!/bin/sh
+# Chrome and Firefox run this file with no arguments and speak native
+# messaging on stdin/stdout. The daemon itself is a separate process.
+exec mwp browser-host

@@ -1,0 +1,48 @@
+# MusicalWallpapers
+# asciiLarp animation is fixed at 24 FPS. That rate is not a setting.
+
+[mode]
+# auto | video | music | static
+# `mwp mode` overrides this until the daemon restarts.
+default = "auto"
+
+[asciilarp]
+columns = 120
+block_width = 8
+block_height = 8
+# A block keeps its color until a channel moves by more than this.
+temporal_threshold = 8
+background = "#000000"
+
+[display]
+# auto | wayland | x11 | headless
+# auto uses Wayland when WAYLAND_DISPLAY is set, otherwise X11.
+backend = "auto"
+pause_on_fullscreen = true
+# Used only when backend = "headless".
+headless_dir = ""
+
+[idle]
+# Drawn as a normal picture when playback stops. Not passed through asciiLarp.
+wallpaper = ""
+# fit | fill | center
+wallpaper_fit = "fill"
+# If set, this command is run and MusicalWallpapers stops drawing so another
+# wallpaper tool can take over. Example for X11 / i3:
+# restore_command = "feh --bg-fill /path/to/wallpaper.png"
+restore_command = ""
+
+[media]
+poll_ms = 400
+# mpv must be started with --input-ipc-server=<path>
+mpv_socket = ""
+# Empty means look up yt-dlp on PATH. Used only for YouTube page URLs.
+yt_dlp = ""
+browser_stale_ms = 3000
+# Optional file to play when the daemon starts.
+local_video = ""
+
+[audio]
+# Music-mode brightness reaction from the PipeWire sink monitor.
+# Does not play audio. Requires `pw-cat` and a running PipeWire daemon.
+reactive = false

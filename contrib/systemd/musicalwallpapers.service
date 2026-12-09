@@ -1,0 +1,14 @@
+[Unit]
+Description=MusicalWallpapers asciiLarp wallpaper daemon
+Documentation=https://github.com/commitium/MusicalWallpapers
+After=graphical-session-pre.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/mwp start --foreground
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

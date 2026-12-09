@@ -1,0 +1,10 @@
+#!/bin/sh
+# MusicalWallpapers user service for runit's per-user runsvdir.
+# Void, and Bedrock strata that supervise with runit, can link this directory
+# into the user's service directory. The process stays in the foreground;
+# runit is the supervisor. Nothing here links against libsystemd.
+exec 2>&1
+if [ -n "$HOME" ] && [ -f "$HOME/.config/musicalwallpapers/config.toml" ]; then
+    exec mwp start --foreground --config "$HOME/.config/musicalwallpapers/config.toml"
+fi
+exec mwp start --foreground

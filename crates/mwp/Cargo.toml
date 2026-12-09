@@ -1,0 +1,29 @@
+[package]
+name = "mwp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "MusicalWallpapers command line"
+publish = false
+
+[[bin]]
+name = "mwp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+asciilarp.workspace = true
+clap.workspace = true
+image.workspace = true
+libc.workspace = true
+mwp-core.workspace = true
+mwp-display.workspace = true
+mwp-media.workspace = true
+serde_json.workspace = true
+signal-hook.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

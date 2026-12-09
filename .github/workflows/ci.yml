@@ -1,0 +1,16 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build and test tools
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg pkg-config libwayland-dev xvfb dbus
+      - name: Test
+        run: cargo test --workspace --locked

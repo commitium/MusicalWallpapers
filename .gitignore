@@ -1,0 +1,6 @@
+/target/
+Cargo.lock.bak
+**/*.ppm
+**/*.rs.bk
+.cache/
+*.swp
